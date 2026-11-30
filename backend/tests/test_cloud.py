@@ -207,10 +207,8 @@ def test_department_agents_see_their_services_and_request_changes(tmp_path, serv
 
 
 def test_every_example_connection_is_valid():
-    from buildanything import tabs
-
     for name in ("connection-github", "connection-altium-365", "connection-fusion-mcp"):
-        cloud.validate(json.loads(tabs.example(name)["connection.json"]))
+        cloud.validate(json.loads(cloud.connector_example(name)["connection.json"]))
 
 
 def test_an_mcp_action_can_pin_arguments_so_test_works_and_read_only_is_enforced(store, tmp_path):

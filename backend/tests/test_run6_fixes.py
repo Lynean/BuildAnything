@@ -82,21 +82,6 @@ def test_bought_parts_need_a_cad_body_unless_loose_or_waived(tmp_path):
     assert "M-13" not in next(t for _, t in gatereport._mechanical_design(led, led.state()) if "bought or existing" in t)
 
 
-def test_a_tab_written_for_another_projects_layout_goes_to_its_service_agent_not_the_departments(tmp_path, monkeypatch):
-    from buildanything import tabs
-
-    project = tmp_path / "car"
-    (project / "mechanics" / "cad" / "robot" / "Desk").mkdir(parents=True)
-    (project / "mechanics" / "cad" / "robot" / "Desk" / "Desk.urdf").write_text("<robot/>")
-    tab = {"id": "fusion", "approved_hash": "h", "intact": True, "projects": ["car"], "approved_title": "Fusion", "by": "external_service", "approved_department": "Mechanical",
-           "approved_reads": [{"path": "mechanics/cad/robot/robot.urdf", "what": "URDF", "made_by": "Mechanical"}, {"path": "mechanics/sim/run.json", "what": "replay", "made_by": "Simulation"}]}
-    monkeypatch.setattr(tabs, "listing", lambda app_root, app_ledger: [tab])
-    wrong = tabs.mismatches(tmp_path, None, project)
-    assert wrong[0]["service"] == "External Service" and wrong[0]["reads"][0]["project_has"] == ["mechanics/cad/robot/Desk/Desk.urdf"]
-    due = tabs.briefs_due(tmp_path, None, project, ["Mechanical", "Simulation"])
-    assert [b["department"] for b in due] == ["Simulation"]  # nothing like run.json exists, so only that one is a real gap
-
-
 def test_a_tool_result_follow_up_gets_a_short_context(tmp_path, monkeypatch):
     from buildanything import headquarters as hq
 

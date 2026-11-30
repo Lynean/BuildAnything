@@ -27,7 +27,7 @@ CATEGORIES = ("microcontroller", "dev_board", "module", "generic")
 REQUIRED: dict[str, list[tuple[str, ...]]] = {
     "microcontroller": [("datasheet",), ("reference_manual",), ("errata",)],
     "dev_board": [("datasheet",), ("user_manual", "schematic")],
-    "module": [("datasheet", "vendor_code")],
+    "module": [("datasheet", "user_manual", "vendor_code")],
     "generic": [],
 }
 DEV_BOARD = re.compile(r"nucleo|devkit|dev\s*kit|dev\s*module|arduino|\bpico\b|launchpad|discovery|thunderboard|feather|blackpill|bluepill|supermini|wemos|nodemcu|\bboard\b", re.I)

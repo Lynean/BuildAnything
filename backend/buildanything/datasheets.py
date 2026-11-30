@@ -42,10 +42,12 @@ other: anything else worth keeping"""
 _PAGE_HEADINGS = [
     re.compile(r"absolute\s+maximum\s+ratings", re.I),
     re.compile(r"recommended\s+operating\s+conditions", re.I),
-    re.compile(r"electrical\s+characteristics|dc\s+characteristics", re.I),
+    re.compile(r"electrical\s+(characteristics|specifications?)|dc\s+characteristics", re.I),
     re.compile(r"(slave|target|device|i2c)\s+address", re.I),
+    re.compile(r"(product|technical|mechanical)?\s*specifications?|interface\s+definition|control\s+signal", re.I),
 ]
-_TABLE_WORDS = re.compile(r"\b(min|max|typ)\b", re.I)
+_TABLE_WORDS = re.compile(r"\b(min|max|typ|rated|voltage|current|power|torque|pulse|operating|output|input)\b", re.I)
+_SPEC_CUES = re.compile(r"\b(\d+(?:\.\d+)?\s*(?:vdc|vac|mv|v|ma|a|w|hz|khz|mhz|us|µs|μs|ms|kg|cm|mm|°c)|rated\s+(current|voltage|power)|dc\s+voltage|stall\s+torque|pulse\s+width|operating\s+voltage)\b", re.I)
 _CONTENTS = re.compile(r"\.{8,}")
 
 
@@ -158,15 +160,30 @@ def page_text(path: Path, page: int) -> str:
     return _PAGES[(*key, page)]
 
 
+def _norm(text: str) -> str:
+    import unicodedata
+
+    # Decode PDF Symbol-encoded Private Use Area ASCII (U+F020..U+F07E, common in MEAN WELL / Asian OEM specs)
+    mapped = "".join(chr(ord(c) - 0xF000) if 0xF020 <= ord(c) <= 0xF07E else c for c in text)
+    return unicodedata.normalize("NFKC", mapped)
+
+
 def select_pages(texts: list[str], limit: int = 4) -> list[int]:
     """Zero-based pages holding limits tables. Reading only these protects the budget."""
+    normed = [_norm(t) for t in texts]
     chosen: list[int] = []
     for heading in _PAGE_HEADINGS:
-        for index, text in enumerate(texts):
+        for index, text in enumerate(normed):
             if heading.search(text) and (_TABLE_WORDS.search(text) or heading is _PAGE_HEADINGS[3]) and not _CONTENTS.search(text):
                 if index not in chosen:
                     chosen.append(index)
                 break
+    if not chosen and normed:
+        scored = sorted(((len(_SPEC_CUES.findall(t)), i) for i, t in enumerate(normed) if not _CONTENTS.search(t)), reverse=True)
+        chosen = [i for hits, i in scored[:limit] if hits >= 2]
+    if not chosen and 0 < len(normed) <= 10:
+        # Short component/PSU specs whose tables use vector/encoded fonts still render visually for the PDF reader.
+        chosen = list(range(min(len(normed), min(limit, 3))))
     return chosen[:limit]
 
 
@@ -264,7 +281,7 @@ def value_on_page(row: Row, page_text: str) -> bool:
     numbers = [v for v in (row.min, row.typ, row.max) if v is not None]
     if not numbers:
         return bool(row.addresses)
-    digits = re.findall(r"\d+(?:\.\d+)?", page_text)
+    digits = re.findall(r"\d+(?:\.\d+)?", _norm(page_text))
     return all(_number_forms(n) & set(digits) for n in numbers)
 
 

@@ -13,10 +13,8 @@
 /dimensions.webp
 
 # Dependencies and build output.
-node_modules/
 .venv/
-/app/dist/
-*.tsbuildinfo
+*.egg-info/
 __pycache__/
 *.pyc
 .pytest_cache/

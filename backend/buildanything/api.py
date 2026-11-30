@@ -1,7 +1,7 @@
 """Local HTTP API for the app. Run with: uvicorn buildanything.api:app --port 8787"""
 from __future__ import annotations
 
-from . import converters, files, services as reception, shape, skills as skillbook, tabcheck, tabs as tabkit, cloud, tabideas, terminals
+from . import autopilot, engine, files, services as reception, shape, skills as skillbook, cloud
 
 import base64
 
@@ -167,6 +167,7 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
             raise HTTPException(400, str(exc)) from exc
 
     services = hq.Services(paper_index, registry)
+    eng = engine.BuildAnythingEngine(root=root, provider=model_provider, papers=paper_index, prices=price_table, secrets=secret_store)
 
     @app.on_event("startup")
     async def record_freezes() -> None:
@@ -175,7 +176,6 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
             from . import freezes
 
             freezes.start(root / "_app" / "logs" / "freezes.log")
-    terminal_box = terminals.Terminals()
     running: dict[str, asyncio.Task] = {}
 
     checking: set[str] = set()
@@ -208,13 +208,14 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
         response = await call_next(request)
         match = re.fullmatch(r"/api/projects/([a-z0-9-]{1,80})/.+", request.url.path)
         # The status check counts too, so work left waiting by a server restart picks up again.
-        if match and (request.method == "POST" or request.url.path.endswith("/hq")) and response.status_code < 400 and (root / match.group(1)).exists():
+        if (
+            match
+            and not request.url.path.endswith(("/hq/advance", "/autopilot"))
+            and (request.method == "POST" or request.url.path.endswith("/hq"))
+            and response.status_code < 400
+            and (root / match.group(1)).exists()
+        ):
             kick(match.group(1))
-        approved_tab = re.fullmatch(r"/api/tabs/([A-Za-z0-9_-]{1,80})/decide", request.url.path)
-        if approved_tab and request.method == "POST" and response.status_code < 400:  # a tab shown on projects may need files from their departments
-            for project_id in tabkit.shown_projects(app_ledger, approved_tab.group(1)):
-                if (root / project_id).exists():
-                    kick(project_id)
         return response
 
     @app.get("/api/projects/{project_id}/hq")
@@ -359,49 +360,7 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
 
     @app.get("/api/projects/{project_id}/files/formats")
     def files_formats(project_id: str) -> dict[str, Any]:
-        found = files.formats(ledger(project_id).root)
-        for row in found["types"]:  # a type with an approved converter opens through it
-            if row["viewer"] in ("unknown", "binary") and converters.approved(app_ledger.root, row["type"]):
-                row["viewer"] = "converter"
-        found["unsupported"] = [r for r in found["types"] if r["viewer"] == "unknown"]
-        found["converters"] = converters.listing(app_ledger.root)
-        return found
-
-    # ---- Converters: the Platform agent teaches the app to show a file type it has no viewer for ----
-
-    def converter_call(work: Any) -> Any:
-        try:
-            return work()
-        except (converters.ConverterError, files.FilesError) as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.get("/api/projects/{project_id}/files/converted")
-    def files_converted(project_id: str, path: str) -> dict[str, Any]:
-        """A file shown through its type's approved converter, or where its type stands if there isn't one yet."""
-        source = converter_call(lambda: files.inside(ledger(project_id).root, path))
-        file_type = converters.type_of(source)
-        info = converters.meta(app_ledger.root, file_type) or {"type": file_type, "status": "none"}
-        if converters.approved(app_ledger.root, file_type):
-            return {"converter": {k: v for k, v in info.items() if k != "preview"}, **converters.view(app_ledger.root, root, source)}
-        return {"converter": {**info, "code": converters.code_of(app_ledger.root, file_type)}}
-
-    @app.post("/api/projects/{project_id}/files/converter")
-    async def files_make_converter(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        led = ledger(project_id)
-        source = converter_call(lambda: files.inside(led.root, str(body.get("path", ""))))
-        try:
-            made = await guarded(project_id, converters.make(app_ledger.root, root, led, gateway(led), source))
-        except converters.ConverterError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        return {"converter": {**made, "code": converters.code_of(app_ledger.root, made.get("type", converters.type_of(source)))}}
-
-    @app.get("/api/platform/converters")
-    def converter_list() -> list[dict[str, Any]]:
-        return converters.listing(app_ledger.root)
-
-    @app.post("/api/platform/converters/decide")
-    def converter_decide(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        return converter_call(lambda: converters.decide(app_ledger.root, app_ledger, str(body.get("type", "")), body.get("approve") is True, str(body.get("reason", "")), Actor.human()))
+        return files.formats(ledger(project_id).root)
 
     @app.get("/api/projects/{project_id}/shape")
     def shape_view(project_id: str) -> dict[str, Any]:
@@ -609,6 +568,68 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
     def reject(project_id: str, record_id: str) -> dict[str, Any]:
         return set_status(project_id, record_id, "record.rejected")
 
+    @app.get("/api/projects/{project_id}/status")
+    def project_status_snapshot(project_id: str) -> dict[str, Any]:
+        return eng.status_snapshot(project_id)
+
+    @app.post("/api/projects/{project_id}/records/confirm-batch")
+    def confirm_batch(project_id: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        return eng.confirm_records(
+            project_id,
+            ids=body.get("ids"),
+            record_types=body.get("record_types"),
+            only_verified=body.get("only_verified", True) is not False,
+            actor=body.get("actor"),
+        )
+
+    @app.post("/api/projects/{project_id}/records/reject-batch")
+    def reject_batch(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        return eng.reject_records(project_id, ids=list(body.get("ids") or []), actor=body.get("actor"))
+
+    @app.post("/api/projects/{project_id}/hq/advance")
+    async def hq_advance_sync(project_id: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        max_steps = int(body.get("max_steps", hq.MAX_STEPS))
+        immediate = body.get("immediate", True) is not False
+        return await eng.advance_project(project_id, max_steps=max_steps, immediate=immediate)
+
+    @app.post("/api/projects/{project_id}/autopilot")
+    async def project_autopilot(project_id: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        policy = autopilot.AutopilotPolicy(**body)
+        return await autopilot.run_project(eng, project_id, policy)
+
+    @app.post("/api/projects/{project_id}/electrical/nets/upsert")
+    def electrical_net_upsert(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        return eng.upsert_net(
+            project_id,
+            name=str(body.get("name", "")),
+            kind=str(body.get("kind", "")),
+            nominal_v=body.get("nominal_v"),
+            members=list(body.get("members") or []),
+            confirm=body.get("confirm", True) is not False,
+            actor=body.get("actor"),
+        )
+
+    @app.post("/api/projects/{project_id}/electrical/nets/merge")
+    def electrical_net_merge(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        return eng.merge_nets(
+            project_id,
+            source_names=list(body.get("source_names") or []),
+            target_name=str(body.get("target_name", "")),
+            kind=body.get("kind"),
+            nominal_v=body.get("nominal_v"),
+            confirm=body.get("confirm", True) is not False,
+            actor=body.get("actor"),
+        )
+
+    @app.post("/api/services/asks/close-batch")
+    def services_close_asks_batch(body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        return eng.close_asks(
+            project_id=body.get("project"),
+            ask_ids=body.get("ask_ids"),
+            reason=str(body.get("reason", "Closed via API.")),
+            actor=body.get("actor"),
+        )
+
     @app.post("/api/projects/{project_id}/gates/{gate}/approve")
     def approve(project_id: str, gate: str) -> dict[str, Any]:
         led = ledger(project_id)
@@ -697,7 +718,6 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
             "project": reception.project_view(project) if project else None,
             "requests": installs.requests()[:30],
             "asks": open_asks,
-            "converters": converters.listing(app_ledger.root),
         }
 
     def service_call(work: Any) -> Any:
@@ -772,49 +792,7 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
         programs = [{"device": d, "run_allowed": sw_mod.autotest_allowed(led, d), "kind": "simulation" if d == hq.SIM_DEVICE else "program"}
                     for d in fw_mod.devices(led.root) if fw_mod.is_computer(led.root, d)]
         return {"project": {"programs": programs, "simulation_first": designneeds.simulation_first(led), "limit": state.limit_usd, "spent": round(state.spent_usd, 4)},
-                "app": {"tab_scripts": tabkit.scripts_allowed(app_ledger), "auto_skills": skillbook.auto_enabled(app_ledger)}}
-
-    # ---- Terminals inside the app, for the person only ----
-
-    def terminal_call(work: Any) -> Any:
-        try:
-            return work()
-        except terminals.TerminalError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.get("/api/terminals")
-    def terminals_list(project: str = "") -> list[dict[str, Any]]:
-        return terminal_box.listing(project)
-
-    @app.post("/api/terminals")
-    def terminals_open(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        project = str(body.get("project", ""))
-        root_dir = project_roots().get(project)
-        if root_dir is None:
-            raise HTTPException(404, "Choose a project first.")
-        return terminal_call(lambda: terminal_box.create(project, root_dir, str(body.get("folder", ""))).view())
-
-    @app.get("/api/terminals/{terminal_id}/output")
-    def terminals_output(terminal_id: str, after: int = 0) -> dict[str, Any]:
-        return terminal_call(lambda: terminal_box.get(terminal_id).output(after))
-
-    @app.post("/api/terminals/{terminal_id}/input")
-    def terminals_input(terminal_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        line = str(body.get("line", ""))
-        if len(line) > 4000 or "\n" in line or "\r" in line:
-            raise HTTPException(400, "Send one line at a time.")
-        terminal_call(lambda: terminal_box.get(terminal_id).send(line))
-        return {"ok": True}
-
-    @app.post("/api/terminals/{terminal_id}/stop")
-    def terminals_stop(terminal_id: str) -> dict[str, Any]:
-        terminal_call(lambda: terminal_box.get(terminal_id).stop())
-        return {"ok": True}
-
-    @app.delete("/api/terminals/{terminal_id}")
-    def terminals_close(terminal_id: str) -> dict[str, Any]:
-        terminal_box.close(terminal_id)
-        return {"ok": True}
+                "app": {"auto_skills": skillbook.auto_enabled(app_ledger)}}
 
     @app.get("/api/skills/auto")
     def skills_auto_get() -> dict[str, bool]:
@@ -841,80 +819,6 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
             for department in skill["departments"]:
                 led.append(Actor.system("reception"), "dept.message", department=department, role="request", **{"from": "External Service"}, text=f"You have a new Skill, approved by the person: {skill['title']} (for {skill['tool']}). {skill['summary']} It's in your Skills from now on; use hand_to_person when the person needs to run something in that tool.")
         return skillbook.listing(app_ledger)
-
-    # ---- Tool tabs: written by the Service agents, approved by a person, shown in a sealed frame ----
-
-    def tab_call(work: Any) -> Any:
-        try:
-            return work()
-        except tabkit.TabError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    def tabs_view() -> dict[str, Any]:
-        return {"tabs": tabkit.listing(app_ledger.root, app_ledger), "scripts": tabkit.scripts_allowed(app_ledger)}
-
-    @app.get("/api/tabs")
-    def tabs_list() -> dict[str, Any]:
-        return tabs_view()
-
-    @app.get("/api/tabs/{tab_id}/files")
-    def tab_files(tab_id: str, which: str = "proposed") -> dict[str, str]:
-        return tab_call(lambda: tabkit.read_files(app_ledger.root, tab_id, which))
-
-    @app.get("/api/tabs/{tab_id}/bundle")
-    def tab_bundle(tab_id: str, which: str = "approved") -> dict[str, str]:
-        return tab_call(lambda: {"js": tabkit.bundle(app_ledger.root, tab_id, "approved" if which == "approved" else "proposed")})
-
-    @app.post("/api/tabs/{tab_id}/decide")
-    def tab_decide(tab_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        """Only a person approves a tab. Approving can also show it on the open project straight away."""
-        approve = body.get("approve") is True
-        tab_call(lambda: tabkit.decide(app_ledger.root, app_ledger, tab_id, approve, str(body.get("reason", "")), Actor.human()))
-        if approve:
-            reception.settle_answered(app_ledger, "tab", tab_id, "tab")
-        if approve and body.get("project") in project_roots():
-            tabkit.set_shown(app_ledger, tab_id, str(body["project"]), True, Actor.human())
-        return tabs_view()
-
-    @app.post("/api/tabs/scripts")
-    def tabs_scripts(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        """Only a person lets tab data scripts run on this computer (in the sandbox)."""
-        tabkit.set_scripts_allowed(app_ledger, body.get("allowed") is True, Actor.human())
-        return tabs_view()
-
-    @app.post("/api/projects/{project_id}/tabs/{tab_id}/show")
-    def tab_show(project_id: str, tab_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        if project_id not in project_roots():
-            raise HTTPException(404, "Unknown project.")
-        tabkit.set_shown(app_ledger, tab_id, project_id, body.get("on") is True, Actor.human())
-        return tabs_view()
-
-    @app.get("/api/projects/{project_id}/departments/{department}/tabs")
-    def department_tabs(project_id: str, department: str) -> list[dict[str, Any]]:
-        return tabkit.for_department(app_ledger.root, app_ledger, project_id, department)
-
-    def tab_which(which: str) -> str:
-        return "approved" if which == "approved" else "proposed"
-
-    @app.get("/api/projects/{project_id}/tabs/{tab_id}/data")
-    def tab_data(project_id: str, tab_id: str, which: str = "approved") -> dict[str, Any]:
-        return tab_call(lambda: tabkit.data(app_ledger.root, tab_id, ledger(project_id).root.name, tab_which(which)))
-
-    @app.post("/api/projects/{project_id}/tabs/{tab_id}/run")
-    async def tab_run(project_id: str, tab_id: str, which: str = "approved") -> dict[str, Any]:
-        led = ledger(project_id)
-        result = await asyncio.to_thread(lambda: tab_call(lambda: tabkit.run(app_ledger.root, app_ledger, tab_id, led.root, tab_which(which))))
-        if not result.get("ok"):
-            raise HTTPException(400, result.get("error", "The data script failed."))
-        return tabkit.data(app_ledger.root, tab_id, led.root.name, tab_which(which))
-
-    @app.get("/api/projects/{project_id}/tabs/{tab_id}/file")
-    def tab_file(project_id: str, tab_id: str, path: str) -> dict[str, Any]:
-        return tab_call(lambda: tabkit.read_project_file(ledger(project_id).root, path))
-
-    @app.get("/api/projects/{project_id}/tabs/{tab_id}/list")
-    def tab_list_files(project_id: str, tab_id: str, dir: str = "", pattern: str = "*") -> list[dict[str, Any]]:
-        return tab_call(lambda: tabkit.list_project_files(ledger(project_id).root, dir, pattern))
 
     # ---- Connections to outside services (APIs and MCP servers) ----
 
@@ -1011,15 +915,6 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
             kick(request["project"])
         return {**connections_view(), "result": result}
 
-    @app.post("/api/projects/{project_id}/tabs/{tab_id}/service")
-    async def tab_service(project_id: str, tab_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        """A tool tab reads from a connected service: read operations only."""
-        led = ledger(project_id)
-        try:
-            return await cloud_store.call(str(body.get("connection", "")), str(body.get("operation", "")), dict(body.get("params") or {}), Actor.system(f"tab:{tab_id}"), led.root.name)
-        except cloud.CloudError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
     @app.get("/api/projects/{project_id}/departments/{department}/capabilities")
     async def department_capabilities(project_id: str, department: str) -> dict[str, Any]:
         """A department's harness: its Skills, the tools, MCP servers and APIs it can use with their live status, its own agent tools, and hand-offs."""
@@ -1077,12 +972,6 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
     def services_messages(side: str) -> list[dict[str, Any]]:
         return service_messages(side)
 
-    @app.post("/api/projects/{project_id}/tab-ideas/dismiss")
-    def tab_idea_dismiss(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        ledger(project_id)
-        tabideas.dismiss(app_ledger, project_id, str(body.get("key", "")), Actor.human())
-        return {"ok": True}
-
     @app.post("/api/services/{side}/chat")
     async def services_chat(side: str, body: dict[str, Any] = Body(...)) -> list[dict[str, Any]]:
         """Talk to External or Internal Service. AI spend goes to the open project."""
@@ -1134,59 +1023,18 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
             return [{"id": c["id"], "state": c["state"], "missing": c["missing"], "last_call": c["last"]} for c in cloud_store.listing()]
 
         async def call_service(connection: str, operation: str, params_json: str = "{}") -> dict[str, Any]:
-            """Run one read operation of a connected service, to test it or to see the shape of its data before writing a tab."""
+            """Run one read operation of a connected service, to test it or inspect its response shape."""
             try:
                 return await cloud_store.call(connection, operation, json.loads(params_json or "{}"), Actor.agent(f"{side}_service"), led.root.name)
             except (ValueError, cloud.CloudError) as exc:
                 return {"error": str(exc)}
 
         def read_example(name: str) -> dict[str, str]:
-            """A worked example tool tab: fusion, mujoco, kicad, matlab or plot. Read one before writing a tab."""
+            """A worked example connection: connection-github, connection-altium-365 or connection-fusion-mcp."""
             try:
-                return tabkit.example(name)
-            except tabkit.TabError as exc:
+                return cloud.connector_example(name)
+            except cloud.CloudError as exc:
                 return {"error": str(exc)}
-
-        def write_tab_file(tab_id: str, path: str, content: str) -> dict[str, Any]:
-            """Write one file of a tool tab: Tab.tsx, cards/<Name>.tsx, adapter.py, README.md or fixture.json. tab_id is short, lowercase, with hyphens."""
-            try:
-                return tabkit.write_file(app_ledger.root, tab_id, path, content)
-            except tabkit.TabError as exc:
-                return {"error": str(exc)}
-
-        def read_tab_files(tab_id: str) -> dict[str, str]:
-            """The files of a tab you're writing."""
-            return tabkit.read_files(app_ledger.root, tab_id)
-
-        def build_tab(tab_id: str) -> dict[str, Any]:
-            """Check and compile a tab, run its data script on the open project in the sandbox (if the person allowed tab scripts), and render it once. Fix everything it reports, then build again."""
-            files = tabkit.read_files(app_ledger.root, tab_id)
-            report: dict[str, Any] = {"rules": tabkit.lint(files)}
-            report["compile"] = tabkit.build(app_ledger.root, tab_id)
-            if "adapter.py" in files:
-                ran = tabkit.run(app_ledger.root, app_ledger, tab_id, led.root, "proposed")
-                report["data_script"] = {k: v for k, v in ran.items() if k != "output"} | ({"output_sample": json.dumps(ran["output"], default=str)[:3000]} if ran.get("ok") else {})
-            if report["compile"]["ok"]:
-                report["render"] = tabcheck.render(app_ledger.root, tab_id, led.root)
-            meta = tabkit._manifest(app_ledger.root, tab_id)
-            if meta.get("reads"):
-                report["reads_now"] = tabkit.reads_status(led.root, meta["reads"])
-            report["clean"] = not report["rules"] and report["compile"]["ok"] and report.get("render", {}).get("ok", False) and report.get("data_script", {}).get("ok", True) is not False
-            return report
-
-        def propose_tab(tab_id: str, tool: str, department: str, title: str, summary: str, exe: str, why: str, reads_json: str = "[]", answers: str = "") -> dict[str, Any]:
-            """Propose a built tab for the person to approve. department: Mechanical, Electrical, Software or Procurement. title: its name in the tab row (2-24 characters). exe: the one program its data script runs with tool.run, such as kicad-cli or matlab, or empty.
-            reads_json declares every project file the tab reads, as a JSON list of {"path": a glob relative to the project such as "mechanics/sim/runs/*.json", "what": what it is, "made_by": the department that makes it, or "Person"}. Once the tab is shown on a project, each department that makes missing files is told to make them at exactly those paths."""
-            try:
-                reads = json.loads(reads_json or "[]")
-            except ValueError:
-                return {"error": "reads_json must be a JSON list."}
-            try:
-                meta = tabkit.propose(app_ledger.root, app_ledger, tab_id, tool, department, title, summary, exe, why, Actor.agent(f"{side}_service"), reads=reads)
-            except tabkit.TabError as exc:
-                return {"error": str(exc)}
-            reception.link_answers(app_ledger, "tab", tab_id, answers)
-            return {"proposed": meta["title"], "department": meta["department"], "program": meta["exe"] or "none", "note": "It waits at Reception, under Tool tabs, for the person to approve it and choose which projects show it."}
 
         def project_environment() -> dict[str, Any]:
             """The open project's Python packages (from what its code imports) and firmware toolchains."""
@@ -1288,11 +1136,6 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
             opened[url.strip()] = text  # only pages actually read can be cited
             return {"title": title, "text": text[:14000]}
 
-        def dismiss_tab_idea(key: str) -> dict[str, Any]:
-            """Record that the person doesn't want a tab for one of tab_ideas (use its key), so it isn't suggested again for this project. Only when they've said so."""
-            tabideas.dismiss(app_ledger, project_id, key, Actor.agent(f"{side}_service"))
-            return {"status": "It won't be suggested again for this project."}
-
         def check_program(name: str) -> dict[str, Any]:
             """Read-only: whether a program is on this computer (including ones installed since the app started), where, and its version. name is the program's command, such as java, gradle or sdkmanager."""
             return reception._cli({"cli": name.strip(), "exe": [name.strip()], "version": ["--version"]}) | {"path": conn.which(name.strip()) or ""}
@@ -1301,15 +1144,13 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
             """Read-only: the programs and toolchains the person approved, whether each is installed now, and how it's installed."""
             return [t for t in reception.catalog_view(services_context(), True) if t.get("custom")]
 
-        tools = [open_asks, read_example, write_tab_file, read_tab_files, build_tab, propose_tab, dismiss_tab_idea] + ([project_environment, propose_install, check_program, programs, search_winget, propose_tool] if side == "internal" else [WebSearchTool(), open_web_page, write_skill, send_guidance, mcp_server_tools, propose_connection, connections, call_service])
+        tools = [open_asks] + ([project_environment, propose_install, check_program, programs, search_winget, propose_tool] if side == "internal" else [read_example, WebSearchTool(), open_web_page, write_skill, send_guidance, mcp_server_tools, propose_connection, connections, call_service])
         threaded = tools
         earlier = hq.remembered([{"role": m["role"], "text": m["text"][:600]} for m in (e["data"] for e in app_ledger.events() if e["kind"] == "service.message" and e["data"]["side"] == side)])
         state = led.state()
-        ideas = [{k: v for k, v in c.items() if k != "weight"} for c in tabideas.candidates(app_ledger.root, app_ledger, led.root, shape.team(state))]
-        values = {"message": message, "project": f"{state.meta.get('name')} (team: {', '.join(shape.team(state))})", "earlier": earlier, "skills": tabkit.builtin_skills(connector=side == "external"),
-                  "tab_ideas": ideas or "None right now.",
+        values = {"message": message, "project": f"{state.meta.get('name')} (team: {', '.join(shape.team(state))})", "earlier": earlier,
+                  **({"skills": cloud.connector_skill()} if side == "external" else {}),
                   "project_files": hq.project_files(led.root),
-                  "tab_python": tabkit.python_packages(led.root, sorted(reception._imports(led.root))[:40]),
                   "project_folder": f"{led.root} (files saved here, such as mechanics/cad/ for CAD or simulation models, are seen by every department)"}
         from .threads import _threaded
 
@@ -1459,7 +1300,7 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
     # These are mistakes or conditions a person can fix, not faults in the app.
     from . import capture, changes, circuits, flashing, interfaces, links, overview, software, traceability
 
-    for problem in (interfaces.InterfaceError, links.LinkError, flashing.FlashError, capture.CaptureError, workspace.SyncError, software.SoftwareError, overview.OverviewError, circuits.CircuitError, changes.ChangeError, traceability.TraceError, designneeds.NeedsError):
+    for problem in (engine.EngineError, interfaces.InterfaceError, links.LinkError, flashing.FlashError, capture.CaptureError, workspace.SyncError, software.SoftwareError, overview.OverviewError, circuits.CircuitError, changes.ChangeError, traceability.TraceError, designneeds.NeedsError):
         app.add_exception_handler(problem, request_problem)
 
     @app.exception_handler(LedgerError)

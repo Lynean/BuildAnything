@@ -1,6 +1,7 @@
 """Compatibility engine. Code decides. If a value is unknown, the answer is unknown."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -8,6 +9,8 @@ from .ledger import ProjectState
 
 DEFAULT_DERATE = 0.20
 AMBIENT_C = 40.0
+_RETURN_NET = re.compile(r"\b(neutral|return|rtn|earth|pe|fg|ground|gnd)\b", re.I)
+_RETURN_PIN = re.compile(r"(?:^|[\s/_-])(n|ac/n|ac\s*n|neutral|rtn|return|pe|earth|fg|gnd)(?:$|[\s/_-])", re.I)
 
 
 @dataclass
@@ -85,7 +88,10 @@ def check_supply(board: Board) -> list[dict]:
         volts = net["fields"].get("nominal_v")
         if net["fields"]["kind"] != "power" or volts is None:
             continue
+        net_name = str(net["fields"].get("name", ""))
         for member in _members(net, "power_in"):
+            if volts == 0 and (_RETURN_NET.search(net_name) or _RETURN_PIN.search(str(member.get("pin", "")))):
+                continue
             cid = member["component"]
             label = f"{board.name(cid)} {member['pin']} on {net['fields']['name']} ({volts:g} V)"
             ceiling = board.param(cid, "abs_max_supply_v")

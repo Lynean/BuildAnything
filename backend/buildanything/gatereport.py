@@ -48,6 +48,15 @@ def modelled_parts(ledger: Ledger) -> set[str]:
     return {b["part"] for b in (latest or {}).get("bodies", []) if b.get("part")} | linked
 
 
+NON_CIRCUIT_NODE = re.compile(r"\b(enclosure|housing|breadboard|perma-?proto|perfboard|protoboard|stripboard|breakout\s+adapter|surface-?mount\s+adapter|smt\s+adapter|logic-?evm|strain\s+relief|heatsink|heat\s+sink|standoff)\b", re.I)
+
+
+def _is_non_circuit_node(state: ProjectState, component: dict[str, Any]) -> bool:
+    """Enclosures, protoboards, and passive SMD-to-DIP carrier boards hold/mount parts rather than acting as schematic net nodes."""
+    text = f"{component['fields'].get('part_number', '')} {component['fields'].get('role', '')} {designneeds._fills(state, component)}"
+    return bool(NON_CIRCUIT_NODE.search(text))
+
+
 def _electrical_design(ledger: Ledger, state: ProjectState) -> list[Blocker]:
     out: list[Blocker] = []
     needs = designneeds.view(ledger)
@@ -103,7 +112,7 @@ def _electrical_design(ledger: Ledger, state: ProjectState) -> list[Blocker]:
             out.append(("Electrical", "Draft the connection list, so every pin is agreed before anything is wired."))
         else:
             joined = {m["component"] for n in wires for m in n["fields"]["members"]}
-            loose = [c["fields"]["part_number"] for c in confirmed if c["id"] not in joined and c["id"] not in exempt]  # A plain cable isn't a circuit node.
+            loose = [c["fields"]["part_number"] for c in confirmed if c["id"] not in joined and c["id"] not in exempt and not _is_non_circuit_node(state, c)]  # Plain cables, enclosures and protoboards aren't circuit nodes.
             if loose:
                 out.append(("Electrical", f"Not connected to anything yet: {', '.join(loose)}."))
     return out
@@ -324,13 +333,17 @@ def _design_review(ledger: Ledger, state: ProjectState) -> list[Blocker]:
     if not traceability.view(ledger)["total"]:
         out.append((YOU, "Confirm the requirements."))
     out += _tests_written(ledger) + _tests_of_stage(ledger, "design", "design-stage")
-    undescribed = 0
+    undescribed: dict[str, list[str]] = {}
     for device in firmware.devices(ledger.root):
+        owner = "Simulation" if device == "simulation" else "Software"
         for file in firmware.scan_workspace(ledger.root, device, firmware.valid_note_ids(state), firmware.component_names(state)):
-            if not file.get("generated"):
-                undescribed += sum(1 for b in file["blocks"] if b["state"] != "documented") + (0 if file["blocks"] else 1)
-    if undescribed:
-        out.append(("Software", f"{undescribed} code blocks or files need an up-to-date description."))
+            if file.get("generated") or firmware.HOST_TEXT.search(file["path"]):
+                continue
+            bad = sum(1 for b in file["blocks"] if b["state"] != "documented") + (0 if file["blocks"] else 1)
+            if bad:
+                undescribed.setdefault(owner, []).append(f"{device}/{file['path']} ({bad})")
+    for owner, items in undescribed.items():
+        out.append((owner, f"{len(items)} code {'file needs' if len(items) == 1 else 'files need'} an up-to-date description: {', '.join(items[:6])}."))
     out += [("Software", text) for text in firmware.pin_problems(ledger.root, state)]
     return out + _unsettled(ledger)
 

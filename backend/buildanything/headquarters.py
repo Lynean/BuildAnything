@@ -380,10 +380,6 @@ def _next_action(ledger: Ledger, running: set[str] | None = None, busy: set[str]
     for asked in [e for e in events if e["kind"] == "command.person" and e["data"]["type"] == "RECHECK"]:
         if f"recheck:{asked['id']}" not in done and asked["data"].get("department") not in busy:
             return f"recheck:{asked['id']}"
-    for brief in tab_briefs(ledger, state):  # a tab on this project reads files a department hasn't made yet
-        step = f"tab_brief:{brief['tab']}:{brief['version']}:{brief['department']}"
-        if step not in done and brief["department"] not in busy:
-            return step
     if not _past_concept(ledger, state):
         drafts = state.of_type("concept_draft")
         return "concept" if not drafts or "summary" not in drafts[-1]["fields"] else None
@@ -455,6 +451,18 @@ def needs(ledger: Ledger) -> list[dict[str, Any]]:
     return [{**n, **({"goto": n.get("goto") or GOTO[n["kind"]]} if n.get("goto") or n["kind"] in GOTO else {})} for n in _needs(ledger)]
 
 
+_EXTERNAL_ASK = re.compile(r"\b(mcp|fusion|solidworks|onshape|altium|kicad|github|nexar|cloud|api|oauth|webhook|online|connector|connection|supplier|skill)\b", re.I)
+
+
+def _ask_service(capability: str, why: str = "") -> str:
+    from . import services as reception
+
+    found = [reception.BY_ID[i]["group"] for i in reception.providers_of(capability) if i in reception.BY_ID]
+    if found:
+        return "External Service" if found[0] in ("cloud", "app") else "Internal Service"
+    return "External Service" if _EXTERNAL_ASK.search(f"{capability} {why}") else "Internal Service"
+
+
 def _needs(ledger: Ledger) -> list[dict[str, Any]]:
     state, events = ledger.state(), ledger.events()
     out: list[dict[str, Any]] = []
@@ -475,8 +483,7 @@ def _needs(ledger: Ledger) -> list[dict[str, Any]]:
     app_folder = ledger.root.parent / "_app"
     for asked in reception.asks(Ledger(app_folder)) if app_folder.is_dir() else []:
         if asked["project"] == ledger.root.name:
-            found = [reception.BY_ID[i]["group"] for i in reception.providers_of(asked["capability"])]
-            side = "External Service" if found and found[0] in ("cloud", "app") else "Internal Service"
+            side = _ask_service(asked["capability"], asked.get("why", ""))
             out.append({"kind": "tool", "key": asked["id"], "text": f"{asked['department']} needs a tool: {asked['capability']}. {asked['why'][:160]}", "goto": side})
     for asked in shape.requests(ledger):
         out.append({"kind": "team", "text": f"{asked['by'].title()} asks to add {asked['department']} to the team: {asked['why'][:180]}", "goto": "Journey"})
@@ -532,21 +539,6 @@ def _needs(ledger: Ledger) -> list[dict[str, Any]]:
                 out.append({"kind": "autotest", "device": device, "text": "Let the app run the simulation's code? Then Simulation runs its simulations itself and saves the results, instead of you running them. It installs the simulation's requirements.txt into this project's Python environment. Allow 'Run code and tests' for it in Settings.", "goto": "Settings"})
             else:
                 out.append({"kind": "autotest", "device": device, "text": f"Let the app run the {device} program's code, builds and tests? Then Software builds and tests after each write and fixes what fails, instead of you running them. Python packages go into this project's environment; build tools run as they are on this computer. Allow 'Run code and tests' for it in Settings.", "goto": "Settings"})
-            break
-    app_root = ledger.root.parent / "_app"
-    if app_root.is_dir() and concept_approved(ledger):
-        from . import tabideas
-
-        from . import tabs
-
-        for wrong in tabs.mismatches(app_root, Ledger(app_root), ledger.root):
-            first = wrong["reads"][0]
-            out.append({"kind": "tab_mismatch", "key": wrong["tab"], "text": f"The {wrong['title']} tab doesn't match this project's files: it looks for {first['path']}, but this project has {', '.join(first['project_has'][:3])}. Ask {wrong['service']} to update the tab to find this project's files.", "goto": wrong["service"]})
-        ideas = tabideas.candidates(app_root, Ledger(app_root), ledger.root, shape.team(state))
-        if ideas:
-            idea = ideas[0]
-            more = f" {len(ideas) - 1} more tab ideas: {', '.join(i['tool'] for i in ideas[1:4])}." if len(ideas) > 1 else ""
-            out.append({"kind": "tab_idea", "key": idea["key"], "text": f"Make a tab in {idea['department']} for {idea['tool']}? It could show {idea['could_show']}. Ask {idea['service']}.{more}", "goto": idea["service"]})
     current = gates.current_gate(state)
     if current and next_action(ledger) is None:
         from . import gatereport
@@ -1105,7 +1097,27 @@ def _lead_tools(ledger: Ledger, gateway: Gateway, department: str, services: Ser
             ledger.append(Actor.agent("mechanical"), "deliverable.saved", department="Mechanical", path=f"mechanics/deliverables/{clean}", chars=len(content))
             return {"saved": f"mechanics/deliverables/{clean}", "note": "Software reads it with read_deliverable."}
 
-        tools += [propose_parts, set_assemblies, save_deliverable, WebSearchTool()]
+        async def build_cad_models(script: str, why: str) -> dict[str, Any]:
+            """Build parametric 3D CAD models (.step and .stl) for project parts in assembly coordinates using CadQuery, without needing Fusion.
+            Write a Python script using `cq` (`cadquery`) and `math` that populates a dict named `parts` mapping current part numbers (such as "M-01", "M-02") to CadQuery Workplane or Shape objects placed in assembly coordinates (mm). Include both fabricated parts and bought-part mounting envelopes.
+            Exports each part's STEP and STL plus a combined mechanics/cad/assembly.step and assembly.stl, measures each part's bounding box and validity, checks pairwise clearances, and automatically links every valid built part in the ledger."""
+            from . import geometry
+
+            numbers = {p["fields"]["number"] for p in mechanical.current_parts(ledger.state())}
+            if not numbers:
+                return {"error": "No parts are on the parts list yet. Propose parts first and wait for the person to add them."}
+            result = await asyncio.to_thread(geometry.build_cad_models, root, script, numbers)
+            if not result.get("ok"):
+                return result
+            linked = []
+            for num, info in result.get("built", {}).items():
+                if info.get("valid"):
+                    ev = f"CadQuery STEP valid=True, size={info['sizeMm']} mm, volume={info['volumeCm3']} cm3, bbox={info['bboxMm']} mm. {why.strip()[:200]}"
+                    ledger.append(Actor.agent("mechanical"), "cad.linked", part=num, tool="CadQuery", reference=info["step"], evidence=ev[:600])
+                    linked.append(num)
+            return {**result, "linked": linked}
+
+        tools += [propose_parts, set_assemblies, save_deliverable, build_cad_models, WebSearchTool()]
     elif department == "Software":
         writes = {"count": 0}
 
@@ -1302,8 +1314,7 @@ async def run_lead(ledger: Ledger, gateway: Gateway, department: str, message: s
             tools.append(department_tool(ledger, gateway, department, services))
         tools.append(request_department_tool(ledger, department))
         tools.append(request_tool_tool(ledger, department))
-        if any(c["status"] == "confirmed" for c in ledger.state().of_type("component")):
-            tools.append(fetch_document_tool(ledger, department))
+        tools.append(fetch_document_tool(ledger, department))
         if department == "Mechanical":
             tools.append(link_cad_tool(ledger))
         tools.append(hand_off_tool(ledger, department))
@@ -1463,9 +1474,8 @@ def request_tool_tool(ledger: Ledger, sender: str) -> Callable[..., str]:
 
         answer = reception.ask(Ledger(ledger.root.parent / "_app"), ledger.root.name, sender, capability, why)
         if answer.startswith("Asked"):
-            found = [reception.BY_ID[i]["group"] for i in reception.providers_of(capability) if i in reception.BY_ID]
             ledger.append(Actor.system("reception"), "tool.requested", department=sender, capability=capability.strip()[:120], why=why.strip()[:400],
-                          service="External Service" if found and found[0] in ("cloud", "app") else "Internal Service")
+                          service=_ask_service(capability, why))
         return answer
 
     return request_tool
@@ -1628,18 +1638,6 @@ async def run_step(ledger: Ledger, gateway: Gateway, action: str, services: Serv
                 await run_clones(ledger, gateway, department, groups, services, kind, done_when, heading)
             else:
                 await run_lead(ledger, gateway, department, text, services, sent=protocol.command(kind, items, done_when))
-    elif action.startswith("tab_brief:"):
-        _, tab_id, version, department = action.split(":")
-        brief = next((b for b in tab_briefs(ledger, state) if b["tab"] == tab_id and b["version"] == version and b["department"] == department), None)
-        if brief:
-            brief = {**brief, "version": version}
-            lines = "\n".join(f"- {r['path']}: {r['what'] or 'see the tab'} ({'none yet' if not r['found'] else str(r['found']) + ' found'})" for r in brief["reads"])
-            text = (f"The {brief['title']} tab now shows on the {brief['shown_in']} screen. {brief['summary']}\n"
-                    f"It reads these files, which your department makes:\n{lines}\n"
-                    "Make the missing ones from your current work and save them at exactly these paths, so the tab shows real results. "
-                    "If your work already produces them somewhere else, save or copy them to these paths too. If a program makes them, run it with run_program (when you have it) and check they appeared. If you need a tool you don't have, ask Reception with request_tool.")
-            _say(ledger, department, "request", text, "Reception")
-            await run_lead(ledger, gateway, department, text, services, sent=protocol.command("TASK", [f"{r['path']}: {r['what']}" for r in brief["reads"]], "Every file the tab reads exists at its path."))
     elif action.startswith("open:"):
         # Departments open in order and read each other's proposals, so they don't need to ask.
         await run_lead(ledger, gateway, action[5:], "", services, nested=True)
@@ -1654,8 +1652,6 @@ def label_for(action: str) -> str:
         return "The reviewer is checking a change"
     if action.startswith("brief_change:"):
         return f"{action.split(':')[2]} is responding to an approved change"
-    if action.startswith("tab_brief:"):
-        return f"{action.split(':')[3]} is making the files a tool tab shows"
     if action.startswith("deliver:"):
         return "Passing on your answer"
     if action == "fetch_docs":
@@ -1678,17 +1674,6 @@ def label_for(action: str) -> str:
     return f"{action[5:]} is preparing its first proposal" if action.startswith("open:") else LABELS[action]
 
 
-def tab_briefs(ledger: Ledger, state: ProjectState) -> list[dict[str, Any]]:
-    """Approved tool tabs on this project whose files a team department still has to make."""
-    app_root = ledger.root.parent / "_app"
-    if not app_root.is_dir() or not concept_approved(ledger):
-        return []
-    from . import tabs
-
-    allowed_runs = sum(1 for e in ledger.events() if e["kind"] == "software.autotest" and e["data"].get("allowed"))
-    return [{**b, "version": f"{b['version']}-{allowed_runs}"} for b in tabs.briefs_due(app_root, Ledger(app_root), ledger.root, shape.team(state))]
-
-
 def department_of(ledger: Ledger, action: str) -> str | None:
     """The department a step belongs to, if it's a department's own work. Those can run side by side."""
     if action.startswith("open:"):
@@ -1699,8 +1684,6 @@ def department_of(ledger: Ledger, action: str) -> str | None:
         return action.split(":")[2]
     if action.startswith("brief_change:"):
         return action.split(":")[2]
-    if action.startswith("tab_brief:"):
-        return action.split(":")[3]
     if action.startswith(("deliver:", "relay:", "recheck:")):
         events = ledger.events()
         if action.startswith("deliver:"):
@@ -1715,7 +1698,7 @@ def department_of(ledger: Ledger, action: str) -> str | None:
 MAX_STEPS = 24
 
 
-async def advance(ledger: Ledger, gateway: Gateway, services: Services, guard: Callable[[Any], Awaitable[Any]] | None = None) -> None:
+async def advance(ledger: Ledger, gateway: Gateway, services: Services, guard: Callable[[Any], Awaitable[Any]] | None = None, *, immediate: bool = False, max_steps: int = MAX_STEPS) -> None:
     """Runs steps until a person is needed. Headquarters' own steps (concept, research, plan, review) take the project's
     lock one at a time. A department's work runs in the background, one job per department, so while one department
     works Headquarters can start another; it waits only when there's nothing else to start."""
@@ -1736,12 +1719,12 @@ async def advance(ledger: Ledger, gateway: Gateway, services: Services, guard: C
 
     try:
         steps = 0
-        while steps < MAX_STEPS:
+        while steps < max_steps:
             for task in [t for t in running if t.done()]:
                 await finish(task)
             busy = {d for _a, d in running.values() if d} | jobs.busy(ledger)
             action = await asyncio.to_thread(next_action, ledger, {a for a, _d in running.values()}, busy)
-            wait = outbox_wait(ledger.events()) if action is not None else 0.0
+            wait = 0.0 if immediate else (outbox_wait(ledger.events()) if action is not None else 0.0)
             if action is not None and wait != 0:  # the person is mid-round: running jobs carry on, new ones wait
                 if wait is None and not running:
                     return  # held until the person presses Send, which starts Headquarters again

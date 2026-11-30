@@ -162,11 +162,12 @@ def validate(raw: dict[str, Any]) -> Manifest:
             raise CloudError("oauth2 needs https token_url (and authorize_url for sign-in).")
         if o.client_id_field not in field_ids or (o.client_secret_field and o.client_secret_field not in field_ids):
             raise CloudError("The OAuth client id (and secret, if any) must be key fields the person fills in.")
-    from .tabs import DEPARTMENTS
+    from . import shape
 
-    bad = [d for d in m.departments if d not in DEPARTMENTS]
+    departments = tuple(shape.DEPARTMENT_TYPES)
+    bad = [d for d in m.departments if d not in departments]
     if bad or not m.departments:
-        raise CloudError(f"departments are some of {', '.join(DEPARTMENTS)}.")
+        raise CloudError(f"departments are some of {', '.join(departments)}.")
     for op in m.operations:
         declared = {p.name for p in op.params}
         used = set(PLACEHOLDER.findall(op.path + json.dumps(op.query) + json.dumps(op.body if op.body is not None else "")))
@@ -644,3 +645,23 @@ class Store:
                             "operations": [{"name": o["name"], "description": o["description"], "changes_something": o["writes"], "params": {p["name"]: f"{p['type']}{'' if p['required'] else ', optional'}: {p['description']}" for p in o["params"]},
                                             **({"warning": "Its recent calls succeeded but sent nothing back. It still works for things it does on this computer: to get results, make what it runs save them to a file in the project folder (such as mechanics/cad/ for a URDF export, or a JSON file of measurements), then read that file."} if o["name"] in hollow else {})} for o in m["operations"]]})
         return out
+
+
+BUILTIN_CONNECTOR = Path(__file__).parent / "builtin_skills" / "service-connector"
+
+
+def connector_skill() -> str:
+    """Built-in Service-connector Skill for External Service."""
+    path = BUILTIN_CONNECTOR / "SKILL.md"
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def connector_example(name: str) -> dict[str, str]:
+    """Read a worked connection example (connection-github, connection-altium-365, connection-fusion-mcp)."""
+    key = name.strip().lower().removeprefix("connection-")
+    examples_dir = BUILTIN_CONNECTOR / "examples"
+    base = examples_dir / key
+    if not base.is_dir():
+        names = sorted("connection-" + p.name for p in examples_dir.iterdir() if p.is_dir()) if examples_dir.is_dir() else []
+        raise CloudError(f"No example called {name}. Examples: {', '.join(names)}.")
+    return {p.relative_to(base).as_posix(): p.read_text(encoding="utf-8") for p in sorted(base.rglob("*")) if p.is_file()}

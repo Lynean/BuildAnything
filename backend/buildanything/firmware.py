@@ -404,7 +404,7 @@ def _scan_workspace(root: Path, device: str, valid_notes: set[str] | None = None
     for path in sorted(p for p in base.rglob("*") if p.is_file() and (p.suffix in (".c", ".cpp", ".h", ".ino", *HOST_SUFFIXES) or (computer and HOST_PATH.match(p.relative_to(base).as_posix()))) and not (NO_WRITE_DIRS & set(p.relative_to(base).parts)) and p.name != "requirements.txt"):
         relative = path.relative_to(base).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
-        if GENERATED_MARK in text[:300] or PIN_MARK in text[:300] or ROBOT_MARK in text[:300]:
+        if GENERATED_MARK in text[:300] or PIN_MARK in text[:300] or ROBOT_MARK in text[:300] or devicefacts.PARTS_MARK in text[:300]:
             out.append({"path": relative, "blocks": [], "plain": text, "outside": "", "generated": True})
             continue
         parsed = parse(text)

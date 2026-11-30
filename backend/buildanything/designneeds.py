@@ -142,8 +142,36 @@ def accept_warning(ledger: Ledger, message: str, reason: str, actor: Actor) -> N
     ledger.append(actor, "compat.accepted", message=message, reason=reason.strip())
 
 
+_EE_ENVELOPE_GROUPS = (
+    re.compile(r"\b(servos?|motors?|actuators?)\b", re.I),
+    re.compile(r"\b(control\s+electronics|microcontroller|mcu|controller|electronics\s+board)\b", re.I),
+    re.compile(r"\b(power\s+supply|power\s+interface|dc\s+supply|ac-?dc|battery|batteries)\b", re.I),
+    re.compile(r"\b(enclosure)\b", re.I),
+    re.compile(r"\b(camera(\s+module)?|webcam)\b", re.I),
+    re.compile(r"\b(power\s+switch|cutoff\s+switch|e-?stop|fuse\s+holder)\b", re.I),
+)
+
+
+def _covered_by_electrical(part: dict[str, Any], state: ProjectState, confirmed: list[dict[str, Any]]) -> bool:
+    """Whole-product CAD puts bought electrical envelopes (motors, controller, PSU, camera, enclosure) on the
+    Mechanical parts list so fits are checked; don't double-count them on the buying list once Electrical has
+    confirmed a real component for that role."""
+    if not confirmed:
+        return False
+    pname = str(part["fields"].get("name", ""))
+    ee_texts = [f"{c['fields'].get('part_number', '')} {c['fields'].get('role', '')} {_fills(state, c)}" for c in confirmed]
+    for pattern in _EE_ENVELOPE_GROUPS:
+        if pattern.search(pname) and any(pattern.search(t) for t in ee_texts):
+            return True
+    return False
+
+
 def to_buy(state: ProjectState, parts: list[dict[str, Any]]) -> list[str]:
-    return [c["fields"]["part_number"] for c in state.of_type("component", "confirmed") if not c["fields"].get("owned")] + [p["fields"]["name"] for p in parts if to_buy_part(p)]
+    confirmed = [c for c in state.of_type("component", "confirmed") if not c["fields"].get("owned")]
+    all_confirmed = state.of_type("component", "confirmed")
+    return [c["fields"]["part_number"] for c in confirmed] + [
+        p["fields"]["name"] for p in parts if to_buy_part(p) and not _covered_by_electrical(p, state, all_confirmed)
+    ]
 
 
 def prices(state: ProjectState) -> dict[str, dict[str, Any]]:
@@ -240,5 +268,10 @@ def to_buy_part(part: dict[str, Any]) -> bool:
 def not_on_order(state: ProjectState, parts: list[dict[str, Any]]) -> list[str]:
     """Things that must be bought, and aren't on any order or already owned."""
     ordered = " ".join(str(o["fields"].get("items", "")).lower() for o in state.of_type("order", "confirmed"))
-    out = [c["fields"]["part_number"] for c in state.of_type("component", "confirmed") if not c["fields"].get("owned") and c["fields"]["part_number"].lower() not in ordered]
-    return out + [p["fields"]["name"] for p in parts if to_buy_part(p) and p["fields"]["name"].lower() not in ordered and p["fields"]["number"].lower() not in ordered]
+    all_confirmed = state.of_type("component", "confirmed")
+    out = [c["fields"]["part_number"] for c in all_confirmed if not c["fields"].get("owned") and c["fields"]["part_number"].lower() not in ordered]
+    return out + [
+        p["fields"]["name"]
+        for p in parts
+        if to_buy_part(p) and not _covered_by_electrical(p, state, all_confirmed) and p["fields"]["name"].lower() not in ordered and p["fields"]["number"].lower() not in ordered
+    ]

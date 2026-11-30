@@ -88,17 +88,21 @@ def _squash(text: str) -> str:
 
 # The unit each numeric fact is kept in. A value written with exactly that unit keeps its number; any other unit,
 # such as MHz for a value in hertz, is refused so the reader converts it and shows the working.
-BASE_UNIT = {"_hz": r"hz", "_ms": r"ms", "_us": r"(?:us|µs|μs)", "_nm": r"n\s*[·.*]?\s*m", "_rpm": r"(?:rpm|r/min)", "_s_per_60": r"s(?:ec)?\s*/\s*60\s*(?:°|º|deg(?:rees?)?)?", "mass_g": r"g", "uart_baud": r"(?:baud|bps)"}
+BASE_UNIT = {"_hz": r"hz", "_ms": r"m(?:sec|s)", "_us": r"(?:u|µ|μ)s(?:ec)?", "_nm": r"n\s*[·.*]?\s*m", "_rpm": r"(?:rpm|r/min)", "_s_per_60": r"s(?:ec)?\s*/\s*60\s*(?:°|º|deg(?:rees?)?)?", "mass_g": r"(?:g|grams?)", "uart_baud": r"(?:baud|bps)"}
 
 
 def bare_number(key: str, value: str) -> str:
-    """A numeric fact keeps its number when the reader added its own unit, such as '55 g' or '0.17 s/60°'."""
-    if key not in NUMERIC or key == "pulse_range_us":
+    """A numeric fact keeps its number when the reader added its own unit or tolerance, such as '55±1 g', '0.17 s/60°' or '500→2500 μsec'."""
+    if key not in NUMERIC:
         return value
+    if key == "pulse_range_us":
+        us_unit = BASE_UNIT["_us"]
+        m = re.fullmatch(rf"\s*(\d+(?:\.\d+)?)\s*(?:{us_unit})?\s*(?:-|–|—|~|→|->|\bto\b)\s*(\d+(?:\.\d+)?)\s*(?:{us_unit})?\s*", value, re.I)
+        return f"{m.group(1)}-{m.group(2)}" if m else value
     unit = next((u for end, u in BASE_UNIT.items() if key.endswith(end) or key == end), None)
     value = re.sub(r"^\s*(?:approx(?:imately|\.)?|about|around|≈|~)\s*", "", value, flags=re.I)  # "approximately 4.8 N·m" is still 4.8 N·m
-    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(.*?)\s*$", value)
-    if unit and m and m.group(2) and re.fullmatch(unit, m.group(2), re.I):
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(?:(?:±|\+/-)\s*\d+(?:\.\d+)?)?\s*(.*?)\s*$", value)
+    if unit and m and (not m.group(2) or re.fullmatch(unit, m.group(2), re.I)):
         return m.group(1)
     return value
 

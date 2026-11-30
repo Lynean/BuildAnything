@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "buildanything": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "C:/Leisure/BuildAnything/backend",
+        "run",
+        "buildanything",
+        "mcp"
+      ],
+      "env": {
+        "BUILDANYTHING_DATA": "C:/Leisure/BuildAnything/projects"
+      }
+    }
+  }
+}
