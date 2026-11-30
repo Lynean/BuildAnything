@@ -17,6 +17,8 @@
 
 ## Live Proof: Buttonless IMU Mouse Ring (`$0` → Gate `G4` Approved)
 
+> **Presentation Deck & Pitch Video:** Open the interactive 10-slide keynote deck ([imu-mouse-ring-slides.html](docs/presentation/imu-mouse-ring-slides.html)) or watch the 41-second 720p H.264 pitch video ([imu-mouse-ring-pitch.mp4](docs/presentation/imu-mouse-ring-pitch.mp4)).
+
 Everything below was designed, verified, simulated, and cost-optimized **100% headlessly** by BuildAnything's departments (commanded over CLI/MCP) in a single end-to-end test — including live **Autodesk Fusion** parametric modeling + native interference analysis (`fusion-mcp`), official datasheet extraction, **<$20/ring** BOM optimization, and **3D MuJoCo rigid-body simulation** wearing the exported Fusion STL meshes:
 
 <table>

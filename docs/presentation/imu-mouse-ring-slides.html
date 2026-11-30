@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>IMU Mouse Ring — Design, Simulation &amp; Sub-$20 Engineering Deck</title>
+<style>
+  :root {
+    --bg: #080b12;
+    --surface: #111827;
+    --surface-2: #1a2335;
+    --border: rgba(255,255,255,0.09);
+    --text: #f3f6fc;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-2: #a78bfa;
+    --copper: #f59e0b;
+    --green: #10b981;
+    --rose: #fb7185;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Inter, Roboto, sans-serif;
+    overflow: hidden;
+  }
+  .deck { width: 100vw; height: 100vh; position: relative; }
+  .slide {
+    position: absolute; inset: 0;
+    padding: 52px 72px 72px;
+    display: flex; flex-direction: column; justify-content: space-between;
+    opacity: 0; pointer-events: none;
+    transform: translateX(36px) scale(0.985);
+    transition: opacity .38s ease, transform .42s cubic-bezier(.22,1,.36,1);
+    background:
+      radial-gradient(900px 500px at 88% 12%, rgba(56,189,248,.11), transparent 60%),
+      radial-gradient(700px 500px at 12% 90%, rgba(167,139,250,.10), transparent 60%),
+      var(--bg);
+  }
+  .slide.active {
+    opacity: 1; pointer-events: auto;
+    transform: translateX(0) scale(1);
+    z-index: 2;
+  }
+  .eyebrow {
+    font-size: 13px; font-weight: 700; letter-spacing: .16em; text-transform: uppercase;
+    color: var(--accent); margin-bottom: 10px;
+  }
+  h1 {
+    font-size: clamp(38px, 4.6vw, 64px); line-height: 1.06; font-weight: 800;
+    letter-spacing: -0.025em;
+    background: linear-gradient(125deg, #ffffff 15%, #bae6fd 65%, #c4b5fd 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  h2 {
+    font-size: clamp(28px, 3vw, 42px); line-height: 1.12; font-weight: 780;
+    letter-spacing: -0.02em; color: #fff; margin-bottom: 14px;
+  }
+  .subtitle {
+    font-size: clamp(16px, 1.45vw, 21px); color: var(--muted); line-height: 1.5; max-width: 780px;
+  }
+  .content { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 22px; margin-top: 12px; min-height: 0; }
+  .grid-2 { display: grid; grid-template-columns: 1.05fr 1fr; gap: 32px; align-items: center; height: 100%; min-height: 0; }
+  .grid-2-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; align-items: stretch; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  .card {
+    background: linear-gradient(180deg, rgba(26,35,53,.88), rgba(17,24,39,.92));
+    border: 1px solid var(--border);
+    border-radius: 18px; padding: 22px 24px;
+    box-shadow: 0 18px 42px rgba(0,0,0,.35);
+  }
+  .card h3 { font-size: 18px; font-weight: 700; color: #fff; margin-bottom: 8px; }
+  .card p, .card li { font-size: 14.5px; color: #cbd5e1; line-height: 1.52; }
+  .card ul { padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
+  .stat {
+    background: rgba(17,24,39,.85); border: 1px solid var(--border);
+    border-radius: 16px; padding: 18px 20px;
+  }
+  .stat .num { font-size: clamp(26px, 2.6vw, 38px); font-weight: 800; color: #fff; letter-spacing: -0.02em; }
+  .stat .num.accent { color: var(--accent); }
+  .stat .num.green { color: var(--green); }
+  .stat .num.copper { color: var(--copper); }
+  .stat .num.purple { color: var(--accent-2); }
+  .stat .lbl { font-size: 13px; color: var(--muted); margin-top: 4px; }
+  .media-frame {
+    background: #05080f; border: 1px solid rgba(56,189,248,.22);
+    border-radius: 18px; overflow: hidden;
+    box-shadow: 0 24px 60px rgba(0,0,0,.55);
+    display: flex; flex-direction: column;
+  }
+  .media-frame img { width: 100%; height: auto; max-height: 58vh; object-fit: contain; display: block; background: #05080f; }
+  .media-caption { padding: 10px 16px; font-size: 13px; color: var(--muted); border-top: 1px solid var(--border); background: rgba(17,24,39,.92); }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+  .pill {
+    font-size: 13px; font-weight: 600; padding: 7px 14px; border-radius: 999px;
+    background: rgba(56,189,248,.12); color: #bae6fd; border: 1px solid rgba(56,189,248,.28);
+  }
+  .pill.green { background: rgba(16,185,129,.12); color: #6ee7b7; border-color: rgba(16,185,129,.3); }
+  .pill.copper { background: rgba(245,158,11,.13); color: #fcd34d; border-color: rgba(245,158,11,.32); }
+  .pill.purple { background: rgba(167,139,250,.13); color: #ddd6fe; border-color: rgba(167,139,250,.32); }
+  table.clean { width: 100%; border-collapse: collapse; font-size: 14px; }
+  table.clean th, table.clean td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+  table.clean th { color: var(--muted); font-weight: 600; font-size: 12.5px; text-transform: uppercase; letter-spacing: .08em; }
+  table.clean td { color: #e2e8f0; }
+  table.clean tr.total td { font-weight: 800; color: var(--green); border-top: 1px solid rgba(16,185,129,.4); border-bottom: none; font-size: 15.5px; }
+  .bar-wrap { display: flex; flex-direction: column; gap: 11px; }
+  .bar-row { display: grid; grid-template-columns: 180px 1fr 64px; gap: 12px; align-items: center; font-size: 13.5px; }
+  .bar-track { height: 12px; background: rgba(255,255,255,.07); border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
+  .bar-fill.copper { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+  .bar-fill.green { background: linear-gradient(90deg, #10b981, #34d399); }
+  .timeline { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .step-num {
+    display: inline-flex; width: 30px; height: 30px; align-items: center; justify-content: center;
+    border-radius: 50%; background: rgba(56,189,248,.16); color: var(--accent); font-weight: 800; font-size: 14px; margin-bottom: 10px;
+  }
+  .step-num.copper { background: rgba(245,158,11,.18); color: var(--copper); }
+  .step-num.green { background: rgba(16,185,129,.18); color: var(--green); }
+  .plot-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .plot-card {
+    background: #fff; border-radius: 14px; overflow: hidden; border: 1px solid var(--border);
+    display: flex; flex-direction: column;
+  }
+  .plot-card img { width: 100%; height: 24vh; object-fit: contain; background: #fff; padding: 6px; }
+  .plot-card .cap { background: var(--surface); color: #cbd5e1; font-size: 12.5px; padding: 8px 12px; }
+  .hud-bar {
+    position: fixed; left: 0; right: 0; bottom: 0; height: 52px; z-index: 10;
+    padding: 0 32px; display: flex; align-items: center; justify-content: space-between;
+    background: linear-gradient(180deg, transparent, rgba(8,11,18,.94));
+    font-size: 13px; color: var(--muted);
+  }
+  .hud-controls { display: flex; align-items: center; gap: 10px; }
+  .hud-controls button {
+    background: rgba(255,255,255,.07); color: #e2e8f0; border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 12px; cursor: pointer; font-size: 12.5px; font-weight: 600;
+  }
+  .hud-controls button:hover { background: rgba(56,189,248,.18); border-color: rgba(56,189,248,.4); color: #fff; }
+  .progress { position: fixed; top: 0; left: 0; height: 3px; background: linear-gradient(90deg, var(--accent), var(--accent-2), var(--copper)); z-index: 20; transition: width .35s ease; }
+
+  @media print {
+    html, body { overflow: visible; height: auto; }
+    .hud-bar, .progress { display: none !important; }
+    .deck { height: auto; }
+    .slide { position: relative; opacity: 1 !important; transform: none !important; page-break-after: always; height: 100vh; }
+  }
+</style>
+</head>
+<body>
+<div class="progress" id="progress"></div>
+<div class="deck" id="deck">
+
+  <!-- SLIDE 1: HERO -->
+  <section class="slide active">
+    <div>
+      <div class="eyebrow">BuildAnything · End-to-End Autonomous Hardware Engineering</div>
+    </div>
+    <div class="content">
+      <div class="grid-2">
+        <div>
+          <h1>IMU Mouse Ring</h1>
+          <p class="subtitle" style="margin-top: 16px;">
+            A sleek, buttonless, chargeable <b>BLE HID wireless mouse ring</b> worn on the index finger — designed, verified to Gate G4, modeled live in Autodesk Fusion, cost-engineered under <b>$20/ring</b>, and simulated in <b>3D MuJoCo physics</b>.
+          </p>
+          <div class="pill-row">
+            <span class="pill">21 × 15 mm Signet Crown</span>
+            <span class="pill copper">Flush Left-Band Touch Pad (M-13)</span>
+            <span class="pill green">~$16.50–$17.50 / Ring BOM</span>
+            <span class="pill purple">28.4 h on 45 mAh Cell</span>
+          </div>
+          <div class="grid-3" style="margin-top: 26px;">
+            <div class="stat"><div class="num accent">0</div><div class="lbl">Fusion CAD Overlaps</div></div>
+            <div class="stat"><div class="num green">64/64</div><div class="lbl">Firmware Tests Passing</div></div>
+            <div class="stat"><div class="num copper">$5.60</div><div class="lbl">Total AI API Spend</div></div>
+          </div>
+        </div>
+        <div class="media-frame">
+          <img src="../assets/mujoco_ring_demo.gif" alt="3D MuJoCo 5-Finger Hand Wearing Fusion IMU Mouse Ring" />
+          <div class="media-caption"><b>Live 3D MuJoCo Physics:</b> 5-finger articulated hand wearing Mechanical's exported Fusion buttonless ring STL (<code>M-01</code>, <code>M-02</code>, copper <code>M-13</code>).</div>
+        </div>
+      </div>
+    </div>
+    <div style="font-size: 13px; color: var(--muted);">Project <code>imu-mouse-ring-auto-a25e98</code> · Gate G4 Approved · Standard BLE HID (Windows / macOS / Linux)</div>
+  </section>
+
+  <!-- SLIDE 2: PROBLEM & VISION -->
+  <section class="slide">
+    <div>
+      <div class="eyebrow">01 · Product Vision</div>
+      <h2>Cursor Control Without Leaving Your Keyboard or Carrying a Mouse</h2>
+      <p class="subtitle">Standard mice tie your hand to a desk. Smart rings today only track health. The IMU Mouse Ring turns natural index-finger motion and subtle thumb taps into a zero-dongle universal BLE HID mouse.</p>
+    </div>
+    <div class="content">
+      <div class="grid-3">
+        <div class="card">
+          <h3>Zero-Dongle Standard BLE HID</h3>
+          <p>Acts natively as a 5-byte Bluetooth Low Energy HID mouse on <b>Windows, macOS, and Linux</b> with zero drivers or USB receiver dongles required.</p>
+        </div>
+        <div class="card">
+          <h3>Natural Wearable Ergonomics</h3>
+          <p>Worn on the index finger (<code>19 mm</code> nominal bore, <code>≤15 g</code> mass target). Compact <code>21 × 15 mm</code> sculpted signet silhouette fits cleanly between knuckles.</p>
+        </div>
+        <div class="card">
+          <h3>Buttonless &amp; Sealed</h3>
+          <p>No mechanical push-button cutouts or screw bosses. Combines a flush curved thumb touch pad on the ring band with precise <code>LSM6DSOXTR</code> IMU sensing + flush pogo charging.</p>
+        </div>
+      </div>
+      <div class="grid-4">
+        <div class="stat"><div class="num accent">≤250 ms</div><div class="lbl">R4/R6/R7 Response Target</div></div>
+        <div class="stat"><div class="num green">≤2 px</div><div class="lbl">R5 Stillness Drift (10 s)</div></div>
+        <div class="stat"><div class="num copper">≥4 hrs</div><div class="lbl">R9 Active-Use Runtime</div></div>
+        <div class="stat"><div class="num purple">&lt;$20</div><div class="lbl">Target Active Unit BOM</div></div>
+      </div>
+    </div>
+    <div></div>
+  </section>
+
+  <!-- SLIDE 3: LIVE FUSION CAD EVOLUTION -->
+  <section class="slide">
+    <div>
+      <div class="eyebrow">02 · Mechanical Engineering (Live Autodesk Fusion MCP)</div>
+      <h2>Three Live CAD Iterations: From 50 mm Box to Seamless 21 × 15 mm Ring</h2>
+      <p class="subtitle">Human-in-the-loop commander feedback drove formal Change Requests (Changes 3 &amp; 4) straight into live Autodesk Fusion scripts with native <code>design.analyzeInterference</code> verification.</p>
+    </div>
+    <div class="content">
+      <div class="timeline">
+        <div class="card">
+          <div class="step-num">1</div>
+          <h3>Baseline Tray (50 × 24 mm)</h3>
+          <ul>
+            <li>31 mm Adafruit 1570 LiPo + JST-PH plug</li>
+            <li>On-ring USB-C socket + 4× M1.6 screw bosses</li>
+            <li>2 side tactile buttons + printed caps</li>
+            <li><b>Owner verdict:</b> "5 cm tray is way too big."</li>
+          </ul>
+        </div>
+        <div class="card">
+          <div class="step-num copper">2</div>
+          <h3>Change 3: Signet Ring (21 × 15 mm)</h3>
+          <ul>
+            <li>Eliminated 50 mm dorsal tray completely</li>
+            <li>Compact <code>18 × 12 mm</code> PCB + <code>15 × 10 × 4 mm</code> LiPo</li>
+            <li>Snap-fit dorsal cap (no 4× screw bosses)</li>
+            <li>2 flush pogo-pin pads (USB-C moves to dock)</li>
+          </ul>
+        </div>
+        <div class="card" style="border-color: rgba(16,185,129,.35);">
+          <div class="step-num green">3</div>
+          <h3>Change 4: Buttonless Ring Band</h3>
+          <ul>
+            <li>Removed both tactile switches &amp; button caps</li>
+            <li>Moved curved copper <code>M-13</code> touch pad (45° arc × 6 mm × 0.3 mm) directly into a flush recess on the <b>left ring band</b></li>
+            <li>Added flush contactless ToF optical window</li>
+            <li><b>Fusion Native Check: 0 solid overlaps</b></li>
+          </ul>
+        </div>
+      </div>
+      <div class="card" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:16px;">
+        <div>
+          <h3>Verified Exported CAD Deliverables</h3>
+          <p><code>fusion_buttonless_coordination.step</code> · <code>fusion_buttonless_shell.stl</code> (115 KB) · <code>fusion_buttonless_cover.stl</code> (11 KB) · <code>M-13.stl</code> (9.5 KB)</p>
+        </div>
+        <span class="pill green">12/12 Valid Solids · 0.000 mm³ Overlap</span>
+      </div>
+    </div>
+    <div></div>
+  </section>
+
+  <!-- SLIDE 4: BUTTONLESS INTERACTION -->
+  <section class="slide">
+    <div>
+      <div class="eyebrow">03 · Human-Computer Interaction</div>
+      <h2>Buttonless Ring-Band Touch + Precision IMU Fusion + Optional ToF</h2>
+      <p class="subtitle">Fusing a flush capacitive electrode on the left arc of the ring band with <code>LSM6DSOXTR</code> accelerometer impulse detection eliminates mechanical wear and accidental brushes.</p>
+    </div>
+    <div class="content">
+      <div class="grid-2">
+        <div class="card">
+          <h3>Gesture Grammar (Implemented &amp; Tested)</h3>
+          <table class="clean" style="margin-top: 8px;">
+            <thead><tr><th>Thumb / Finger Action</th><th>Host Mouse Action</th><th>Sim Latency</th></tr></thead>
+            <tbody>
+              <tr><td><b>Deliberate Yaw / Pitch</b></td><td>Smooth relative cursor X / Y</td><td><code>9.6 ms</code></td></tr>
+              <tr><td><b>Single Tap</b> on <code>M-13</code> + ≥0.25 g</td><td>Left Click</td><td><code>188.5 ms</code></td></tr>
+              <tr><td><b>Double Tap</b> on <code>M-13</code></td><td>Right Click</td><td><code>28.8 ms</code></td></tr>
+              <tr><td><b>Tap &amp; Hold</b> + Move → Lift</td><td>Click-and-Drag + Clean Release</td><td><code>11.5 / 34.6 ms</code></td></tr>
+              <tr><td><b>Tap + Hold</b> → Pitch / Roll</td><td>Scroll Mode: Vertical Wheel &amp; Horizontal Pan</td><td><code>38.5 / 40.4 ms</code></td></tr>
+              <tr><td><b>Hand Tremor / Brush</b> (&lt;0.25 g)</td><td>Rejected (Zero false clicks)</td><td><code>0 false hits</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:16px;">
+          <div class="card">
+            <h3>Why Ring-Band Touch + IMU Beats Either Alone</h3>
+            <ul>
+              <li><b>Zero release ambiguity:</b> Capacitive contact confirms exact thumb lift during drag-and-drop.</li>
+              <li><b>False-touch immunity:</b> Requiring a crisp <code>≥0.25 g</code> IMU micro-impulse rejects accidental brushes against pockets or desks.</li>
+              <li><b>On-chip ML ready:</b> <code>LSM6DSOXTR</code> includes a microamp-class Machine Learning Core (MLC) &amp; FSM for gesture wake-up.</li>
+              <li><b>Contactless ToF window:</b> Reserved <code>VL53L4CD</code> window on the lower rim supports air-vs-surface mode &amp; proximity assist.</li>
+            </ul>
+          </div>
+          <div class="stat"><div class="num green">64 / 64 Tests Pass</div><div class="lbl">25 ring (incl. Change 4 suite) + 10 computer + 29 ring-sim behavioral unit tests</div></div>
+        </div>
+      </div>
+    </div>
+    <div></div>
+  </section>
+
+  <!-- SLIDE 5: HARDWARE & ELECTRICAL -->
+  <section class="slide">
+    <div>
+      <div class="eyebrow">04 · Electrical Engineering &amp; Battery Safety</div>
+      <h2>Verified 15-Component Architecture · 100% Manufacturer Datasheets</h2>
+      <p class="subtitle">Every IC and passive is backed by its official manufacturer PDF, 152 confirmed datasheet limits, 17 verified nets with zero compatibility failures, and passed battery protection review (<code>T12</code>).</p>
+    </div>
+    <div class="content">
+      <div class="grid-2-eq">
+        <div class="card">
+          <h3>Core Silicon &amp; Sensing</h3>
+          <table class="clean" style="margin-top:6px;">
+            <tbody>
+              <tr><td><b>BLE MCU</b></td><td>Raytac <code>MDBT42Q-512KV2</code> (nRF52832, integrated antenna)</td></tr>
+              <tr><td><b>6-Axis IMU</b></td><td>ST <code>LSM6DSOXTR</code> (400 kHz I²C, on-chip MLC &amp; FSM)</td></tr>
+              <tr><td><b>Touch Pad</b></td><td><code>M-13</code> flush curved copper electrode on left ring band</td></tr>
+              <tr><td><b>3.0 V LDO</b></td><td>TI <code>TPS7A0230PDBVR</code> (ultra-low Iq nanopower regulator)</td></tr>
+              <tr><td><b>Charging</b></td><td>2 flush pogo-pin pads on ring → external USB-C dock (<code>USB4085-GF-A</code>)</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="card" style="border-color: rgba(16,185,129,.32);">
+          <h3>Battery Protection Review (Test T12 — PASSED)</h3>
+          <ul>
+            <li><b>Charger IC (<code>BQ25186DLHR</code>):</b> 2.7–18 V input (25 V abs max), I²C-programmable <code>VBATREG = 4.20 V</code>, scalable <code>ICHG ≤ 0.5C</code> (down to ≤20 mA for 45 mAh cell), 3.0 V UVLO, active-low <code>/INT</code> fault pulse.</li>
+            <li><b>Thermal Cutoff (<code>NTCG103JF103FT1</code>):</b> 10 kΩ NTC (B=3380 K) coupled to cell face via <code>M-12</code> pad cutout feeds BQ25186 JEITA TS window to inhibit charging outside <b>0 °C – 45 °C</b>.</li>
+            <li><b>Hardware Inhibit:</b> <code>2N7002</code> MOSFET gate on <code>CHARGER_ENABLE_N</code> + integrated cell PCM for over-discharge &amp; short-circuit protection.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="grid-4">
+        <div class="stat"><div class="num accent">15 / 15</div><div class="lbl">Official PDFs Verified</div></div>
+        <div class="stat"><div class="num green">152</div><div class="lbl">Confirmed Datasheet Limits</div></div>
+        <div class="stat"><div class="num green">17 / 0</div><div class="lbl">Net Checks (Pass / Fail)</div></div>
+        <div class="stat"><div class="num copper">T12 Pass</div><div class="lbl">Battery Safety Design Review</div></div>
+      </div>
+    </div>
+    <div></div>
+  </section>
+
+  <!-- SLIDE 6: SUB-$20 BOM -->
+  <section class="slide">
+    <div>
+      <div class="eyebrow">05 · Procurement &amp; Cost Engineering</div>
+      <h2>Driven Under $20 / Ring — 78% Reduction From Initial Prototype Quote</h2>
+      <p class="subtitle">Replacing high-markup retail packs (Han-Sphere $28.50 PCB, $8.45 JST harness, $11.55 36-yard tape roll, removed screws &amp; switches) with JLCPCB / LCSC / DigiKey sourcing brings the active signet-ring BOM to <b>~$16.50–$17.50</b>.</p>
+    </div>
+    <div class="content">
+      <div class="grid-2">
+        <div class="card">
+          <h3>Active Per-Ring BOM Breakdown (USD)</h3>
+          <div class="bar-wrap" style="margin-top: 14px;">
+            <div class="bar-row"><span>MDBT42Q BLE MCU</span><div class="bar-track"><div class="bar-fill" style="width:95%"></div></div><b>$4.95</b></div>
+            <div class="bar-row"><span>LSM6DSOXTR 6-Axis IMU</span><div class="bar-track"><div class="bar-fill" style="width:73%"></div></div><b>$3.79</b></div>
+            <div class="bar-row"><span>BQ25186DLHR Charger</span><div class="bar-track"><div class="bar-fill" style="width:49%"></div></div><b>$2.54</b></div>
+            <div class="bar-row"><span>Compact 401015 LiPo (est.)</span><div class="bar-track"><div class="bar-fill copper" style="width:40%"></div></div><b>~$2.00</b></div>
+            <div class="bar-row"><span>USB4085 (Dock) + TPS7A0230</span><div class="bar-track"><div class="bar-fill" style="width:34%"></div></div><b>$1.75</b></div>
+            <div class="bar-row"><span>2N7002 + NTC + 9 Passives</span><div class="bar-track"><div class="bar-fill" style="width:28%"></div></div><b>$1.46</b></div>
+            <div class="bar-row"><span>2-Layer 18×12 PCB (JLCPCB)</span><div class="bar-track"><div class="bar-fill green" style="width:10%"></div></div><b>$0.40</b></div>
+            <div class="bar-row"><span>M-13 Foil + 3 g PETG Shell</span><div class="bar-track"><div class="bar-fill green" style="width:6%"></div></div><b>~$0.15</b></div>
+          </div>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:18px;">
+          <div class="stat" style="border-color: rgba(16,185,129,.4);">
+            <div class="num green">~$17.04 / ring</div>
+            <div class="lbl">Active Change 3 + Change 4 BOM (vs. $20.00 target &amp; $80.35 initial estimate)</div>
+          </div>
+          <div class="card">
+            <h3>Key Cost-Down Wins</h3>
+            <ul>
+              <li><b>PCB Fabrication:</b> <code>$28.50</code> → <b><code>$2.00</code> for 5 boards</b> at JLCPCB (<code>$0.40</code>/ring).</li>
+              <li><b>Eliminated Hardware:</b> Removed 4× M1.6 screws (<code>$3.75</code>), JST-PH harness (<code>$8.45</code>), and 2× mechanical switches (<code>$1.12</code>).</li>
+              <li><b>One-Off Order Optimization:</b> Consolidating passives, IMU, thermistor &amp; PCB onto <b>LCSC + JLCPCB</b> minimizes multi-vendor shipping overhead.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div></div>
+  </section>
+
+  <!-- SLIDE 7: END-TO-END BEHAVIORAL & POWER SIMULATION -->
+  <section class="slide">
+    <div>
+      <div class="eyebrow">06 · End-to-End Behavioral &amp; Power Simulation</div>
+      <h2>Every Performance &amp; Endurance Target Cleared in Headless Simulation</h2>
+      <p class="subtitle">Simulation imported Software's unmodified <code>ring/app.py</code> and <code>computer/app.py</code> with realistic <code>LSM6DSOXTR</code> noise, tremor stress tests, and the exact R9 10-second active duty cycle.</p>
+    </div>
+    <div class="content">
+      <div class="grid-2">
+        <div class="media-frame">
+          <img src="../assets/ring_cursor_demo.gif" alt="End-to-end IMU ring cursor and gesture simulation" />
+          <div class="media-caption"><b>584-frame animated run:</b> live ring orientation, <code>M-13</code> touch state, and host HID cursor + scroll output.</div>
+        </div>
+        <div class="plot-grid">
+          <div class="plot-card">
+            <img src="../assets/pointer_response.png" alt="R4 Pointer Response" />
+            <div class="cap"><b>R4 Pointer:</b> 9.6 ms vs 250 ms limit</div>
+          </div>
+          <div class="plot-card">
+            <img src="../assets/gesture_scroll_tremor.png" alt="R6 R7 Gestures and Tremor" />
+            <div class="cap"><b>R6/R7 &amp; Tremor:</b> All ≤188.5 ms · 0 false clicks</div>
+          </div>
+          <div class="plot-card">
+            <img src="../assets/duty_runtime.png" alt="R9 Runtime" />
+            <div class="cap"><b>R9 Endurance:</b> 28.4 h (45 mAh) / 63.1 h (100 mAh)</div>
+          </div>
+          <div class="plot-card">
+            <img src="../assets/drift.png" alt="R5 Stillness Drift" />
+            <div class="cap"><b>R5 Stillness Drift:</b> 0 HID counts over 10 s</div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div></div>
+  </section>
+
+  <!-- SLIDE 8: 3D MUJOCO RIGID-BODY HAND PHYSICS -->
+  <section class="slide">
+    <div>
+      <div class="eyebrow">07 · 3D MuJoCo Rigid-Body Hand Physics</div>
+      <h2>Real Fusion STL Ring on an Articulated 5-Finger Hand in MuJoCo 3.17</h2>
+      <p class="subtitle">Loaded Mechanical's exported binary STL meshes onto a full 5-finger articulated right hand with live MuJoCo <code>&lt;gyro&gt;</code>, <code>&lt;accelerometer&gt;</code>, <code>&lt;touch&gt;</code>, and <code>&lt;rangefinder&gt;</code> (ToF) sensors.</p>
+    </div>
+    <div class="content">
+      <div class="grid-2-eq">
+        <div class="media-frame">
+          <img src="../assets/mujoco_keyframes.png" alt="3D MuJoCo 5-Finger Hand Keyframes" />
+          <div class="media-caption"><b>Studio-lit 5-finger hand keyframes:</b> stillness, pointer sweep, thumb tap on copper <code>M-13</code>, drag, and pitch scroll.</div>
+        </div>
+        <div class="media-frame">
+          <img src="../assets/mujoco_sensors_and_cursor.png" alt="MuJoCo Real Sensor Traces" style="background:#fff;" />
+          <div class="media-caption"><b>MuJoCo sensor telemetry:</b> real <code>1.5 g</code> accel impulses, physical <code>&lt;touch&gt;</code> contact forces, ToF <code>15→2.5 mm</code> thumb proximity dips, and HID cursor counts.</div>
+        </div>
+      </div>
+    </div>
+    <div></div>
+  </section>
+
+  <!-- SLIDE 9: HOW BUILDANYTHING BUILT IT -->
+  <section class="slide">
+    <div>
+      <div class="eyebrow">08 · Powered by Headless BuildAnything</div>
+      <h2>One AI Commander + 31 Specialist Agents + Deterministic Gate Governance</h2>
+      <p class="subtitle">No GUI clicks required. An outer AI agent drove BuildAnything over MCP/CLI while real CAD, datasheet, circuit, code, and physics checks enforced engineering rigor at every gate.</p>
+    </div>
+    <div class="content">
+      <div class="grid-3">
+        <div class="card">
+          <h3>Headless MCP / CLI / API</h3>
+          <ul>
+            <li><b>FastMCP Server:</b> 26 tools + 3 resources (<code>stdio</code> &amp; HTTP)</li>
+            <li><b>JSON CLI:</b> <code>uv run buildanything ...</code></li>
+            <li><b>FastAPI Server:</b> OpenAPI docs + Autopilot runner</li>
+            <li><b>External Tool Bridge:</b> Trusted live writes to <b>Autodesk Fusion MCP</b></li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Multi-Department Rigor</h3>
+          <ul>
+            <li><b>Mechanical:</b> CadQuery + live Fusion scripts &amp; interference checks</li>
+            <li><b>Electrical:</b> Official PDF verification + 152 limit checks + net DRC</li>
+            <li><b>Software:</b> Block-annotated code + automated unit test runner</li>
+            <li><b>Simulation &amp; Procurement:</b> MuJoCo physics + real distributor quotes</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Auditability &amp; Cost</h3>
+          <ul>
+            <li><b>Append-Only Ledger:</b> Every decision, change review &amp; test logged</li>
+            <li><b>Zero Bypassed Gates:</b> <code>G0 → G1 → G2 → G3 → G4</code> all cleared legitimately</li>
+            <li><b>Formal Change Control:</b> Independent reviewer audited Changes 1, 3, and 4</li>
+            <li><b>Total API Cost:</b> <code>~$5.60</code> across the entire multi-iteration run</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+    <div></div>
+  </section>
+
+  <!-- SLIDE 10: ROADMAP TO G5 BUILD -->
+  <section class="slide">
+    <div>
+      <div class="eyebrow">09 · Next Milestone — Gate G5 (Build &amp; Bring-Up)</div>
+      <h2>Ready to Fabricate Prototype v1 and Run Worn-Ring Hardware Tests</h2>
+      <p class="subtitle">Gate G4 (Design Review) is approved. Four clear steps take the buttonless IMU Mouse Ring from verified digital twin to working physical hardware on your finger.</p>
+    </div>
+    <div class="content">
+      <div class="grid-4">
+        <div class="card">
+          <div class="step-num">1</div>
+          <h3>Finalize Compact Cell &amp; PCB</h3>
+          <p>Lock in checkout quote for a documented <code>401015</code> 45 mAh PCM cell; complete 2-layer <code>18 × 12 mm</code> KiCad layout with BLE antenna keep-out &amp; flush pogo pads.</p>
+        </div>
+        <div class="card">
+          <div class="step-num copper">2</div>
+          <h3>Order &amp; Print (&lt;$20 BOM)</h3>
+          <p>Order consolidated LCSC + JLCPCB BOM + 5× PCBs (<code>$2</code>), 3D print sculpted PETG ring + snap cap (19 mm bore), apply curved <code>M-13</code> copper foil electrode.</p>
+        </div>
+        <div class="card">
+          <div class="step-num purple">3</div>
+          <h3>Flash nRF52832 &amp; Calibrate</h3>
+          <p>Port tested gesture engine to nRF52832 BLE HID firmware; calibrate worn-finger <code>0.25 g</code> tap threshold and capacitive touch baseline on real hardware.</p>
+        </div>
+        <div class="card">
+          <div class="step-num green">4</div>
+          <h3>Gate G5/G6 Bench Proof</h3>
+          <p>Verify ≤15 g mass, ≤250 ms OS latency, ≤2 px stillness drift, 0–45 °C charging cutoff, ≥4 h endurance, and dongle-free Windows/macOS/Linux HID pairing.</p>
+        </div>
+      </div>
+      <div class="card" style="text-align:center; padding: 20px;">
+        <h3 style="margin-bottom:4px;">github.com/Lynean/BuildAnything</h3>
+        <p>Full source, MCP server, CLI, Stage-5-Check Gate Report, Fusion STEP/STL exports, and MuJoCo 3D simulations.</p>
+      </div>
+    </div>
+    <div></div>
+  </section>
+
+</div>
+
+<div class="hud-bar">
+  <div><b>IMU Mouse Ring</b> · BuildAnything Engineering Showcase</div>
+  <div class="hud-controls">
+    <span id="counter" style="margin-right:8px; font-variant-numeric: tabular-nums;">1 / 10</span>
+    <button onclick="go(-1)">← Prev</button>
+    <button onclick="go(1)">Next →</button>
+    <button onclick="toggleFull()">Fullscreen (F)</button>
+    <button onclick="window.print()">Export PDF</button>
+  </div>
+</div>
+
+<script>
+  const slides = [...document.querySelectorAll('.slide')];
+  const counter = document.getElementById('counter');
+  const progress = document.getElementById('progress');
+  let idx = 0;
+
+  function render() {
+    slides.forEach((s, i) => s.classList.toggle('active', i === idx));
+    counter.textContent = `${idx + 1} / ${slides.length}`;
+    progress.style.width = `${((idx + 1) / slides.length) * 100}%`;
+    history.replaceState(null, '', `#${idx + 1}`);
+  }
+  function go(d) { idx = Math.max(0, Math.min(slides.length - 1, idx + d)); render(); }
+  function toggleFull() {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+    else document.exitFullscreen?.();
+  }
+  document.addEventListener('keydown', e => {
+    if (['ArrowRight', ' ', 'PageDown'].includes(e.key)) { e.preventDefault(); go(1); }
+    else if (['ArrowLeft', 'PageUp'].includes(e.key)) { e.preventDefault(); go(-1); }
+    else if (e.key === 'Home') { idx = 0; render(); }
+    else if (e.key === 'End') { idx = slides.length - 1; render(); }
+    else if (e.key.toLowerCase() === 'f') toggleFull();
+  });
+  const h = parseInt(location.hash.slice(1), 10);
+  if (h >= 1 && h <= slides.length) idx = h - 1;
+  render();
+</script>
+</body>
+</html>
