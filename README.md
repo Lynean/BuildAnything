@@ -26,7 +26,7 @@ Everything below was designed, verified, simulated, and cost-optimized **100% he
     <td align="center" width="52%">
       <img src="docs/assets/mujoco_ring_demo.gif" alt="3D MuJoCo Rigid-Body IMU Mouse Ring Simulation" width="100%" />
       <br />
-      <sub><b>3D MuJoCo Rigid-Body Physics</b> — Articulated index finger &amp; thumb wearing the exported Autodesk Fusion buttonless signet-ring STL meshes (<code>M-01</code>, <code>M-02</code>, <code>M-13</code>), with live MuJoCo <code>&lt;gyro&gt;</code>, <code>&lt;accelerometer&gt;</code>, <code>&lt;touch&gt;</code> &amp; <code>&lt;rangefinder&gt;</code> sensors driving the real <code>ring</code>/<code>computer</code> code.</sub>
+      <sub><b>3D MuJoCo Rigid-Body Physics</b> — Clean single articulated index finger &amp; thumb sphere wearing the exported Autodesk Fusion buttonless signet-ring STL meshes (<code>M-01</code>, <code>M-02</code>, <code>M-13</code>), with live MuJoCo <code>&lt;gyro&gt;</code>, <code>&lt;accelerometer&gt;</code>, <code>&lt;touch&gt;</code> &amp; <code>&lt;rangefinder&gt;</code> sensors driving real click &amp; drag HID events.</sub>
     </td>
     <td align="center" width="48%">
       <img src="docs/assets/ring_cursor_demo.gif" alt="End-to-End IMU Ring Cursor & Gesture Simulation" width="100%" />

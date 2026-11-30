@@ -176,8 +176,8 @@
           </div>
         </div>
         <div class="media-frame">
-          <img src="../assets/mujoco_ring_demo.gif" alt="3D MuJoCo 5-Finger Hand Wearing Fusion IMU Mouse Ring" />
-          <div class="media-caption"><b>Live 3D MuJoCo Physics:</b> 5-finger articulated hand wearing Mechanical's exported Fusion buttonless ring STL (<code>M-01</code>, <code>M-02</code>, copper <code>M-13</code>).</div>
+          <img src="../assets/mujoco_ring_demo.gif" alt="3D MuJoCo Single Finger Wearing Fusion IMU Mouse Ring" />
+          <div class="media-caption"><b>Live 3D MuJoCo Physics:</b> Minimalist articulated index finger &amp; thumb sphere wearing Mechanical's exported Fusion buttonless ring STL (<code>M-01</code>, <code>M-02</code>, <code>M-13</code>) — real left-click (<code>182.7 ms</code>) &amp; hold-drag-release (<code>5.8–28.8 ms</code>).</div>
         </div>
       </div>
     </div>
@@ -424,22 +424,22 @@
     <div></div>
   </section>
 
-  <!-- SLIDE 8: 3D MUJOCO RIGID-BODY HAND PHYSICS -->
+  <!-- SLIDE 8: 3D MUJOCO RIGID-BODY FINGER PHYSICS -->
   <section class="slide">
     <div>
-      <div class="eyebrow">07 · 3D MuJoCo Rigid-Body Hand Physics</div>
-      <h2>Real Fusion STL Ring on an Articulated 5-Finger Hand in MuJoCo 3.17</h2>
-      <p class="subtitle">Loaded Mechanical's exported binary STL meshes onto a full 5-finger articulated right hand with live MuJoCo <code>&lt;gyro&gt;</code>, <code>&lt;accelerometer&gt;</code>, <code>&lt;touch&gt;</code>, and <code>&lt;rangefinder&gt;</code> (ToF) sensors.</p>
+      <div class="eyebrow">07 · 3D MuJoCo Rigid-Body Finger Physics</div>
+      <h2>Real Fusion STL Ring on a Minimalist Index Finger + Thumb Sphere in MuJoCo 3.17</h2>
+      <p class="subtitle">Loaded Mechanical's exported binary STL meshes onto a clean single articulated index finger with a sphere thumb probe and live MuJoCo <code>&lt;gyro&gt;</code>, <code>&lt;accelerometer&gt;</code>, <code>&lt;touch&gt;</code>, and <code>&lt;rangefinder&gt;</code> (ToF) sensors.</p>
     </div>
     <div class="content">
       <div class="grid-2-eq">
         <div class="media-frame">
-          <img src="../assets/mujoco_keyframes.png" alt="3D MuJoCo 5-Finger Hand Keyframes" />
-          <div class="media-caption"><b>Studio-lit 5-finger hand keyframes:</b> stillness, pointer sweep, thumb tap on copper <code>M-13</code>, drag, and pitch scroll.</div>
+          <img src="../assets/mujoco_keyframes.png" alt="3D MuJoCo Single Finger Keyframes" />
+          <div class="media-caption"><b>Minimalist single-finger keyframes:</b> stillness, pointer sweep (<code>57.7 ms</code>), thumb-sphere left-click (<code>182.7 ms</code>), and hold-drag-release (<code>5.8–28.8 ms</code>, <code>buttons=1</code>).</div>
         </div>
         <div class="media-frame">
           <img src="../assets/mujoco_sensors_and_cursor.png" alt="MuJoCo Real Sensor Traces" style="background:#fff;" />
-          <div class="media-caption"><b>MuJoCo sensor telemetry:</b> real <code>1.5 g</code> accel impulses, physical <code>&lt;touch&gt;</code> contact forces, ToF <code>15→2.5 mm</code> thumb proximity dips, and HID cursor counts.</div>
+          <div class="media-caption"><b>MuJoCo sensor telemetry:</b> crisp <code>1.65 N</code> sustained contact forces on <code>M-13</code>, real accel impulses, ToF rangefinder dips, and live HID <code>drag</code> &amp; <code>buttons=1</code> output.</div>
         </div>
       </div>
     </div>
