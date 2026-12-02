@@ -52,8 +52,16 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
 
     @mcp.tool
     def get_project_status(project_id: str) -> dict[str, Any]:
-        """Get a compact all-in-one status snapshot: gates, spend, team, needs, blockers, pending counts, deliverables, and next action."""
+        """Get a compact all-in-one status snapshot: gates, spend, telemetry, team, needs, blockers, pending counts, deliverables, and next action."""
         return eng.status_snapshot(project_id)
+
+    @mcp.tool
+    def list_pending_records(
+        project_id: str,
+        record_types: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """List individual proposed records with IDs, summaries, verified flags, and fields so you can selectively confirm or reject them."""
+        return eng.list_pending_records(project_id, record_types=record_types)
 
     @mcp.tool
     async def advance_project(
@@ -190,6 +198,17 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         return eng.reject_records(project_id, ids=ids, actor=actor)
 
     @mcp.tool
+    def retire_records(
+        project_id: str,
+        ids: list[str],
+        reason: str,
+        change_id: str = "",
+        actor: str = "ai",
+    ) -> dict[str, Any]:
+        """Retire/supersede obsolete confirmed or proposed records (e.g., components or parts removed by an approved Change Request) while keeping them in the audit log."""
+        return eng.retire_records(project_id, ids=ids, reason=reason, change_id=change_id, actor=actor)
+
+    @mcp.tool
     def decide_findings(
         project_id: str,
         decisions: list[dict[str, Any]],
@@ -248,10 +267,20 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         department: Literal["Mechanical", "Electrical", "Software", "Simulation", "Procurement"],
         message: str,
         command_type: Literal["RECHECK", "TASK"] | None = None,
+        max_turns: int | None = None,
+        tier: Literal["Fast", "Standard", "Deep"] | None = None,
         actor: str = "ai",
     ) -> dict[str, Any]:
-        """Chat directly with a department Lead, or queue a RECHECK/TASK command."""
-        return await eng.talk_department(project_id, department=department, message=message, command_type=command_type, actor=actor)
+        """Chat directly with a department Lead (with optional max_turns 4..24 and tier override), or queue a RECHECK/TASK command."""
+        return await eng.talk_department(
+            project_id,
+            department=department,
+            message=message,
+            command_type=command_type,
+            max_turns=max_turns,
+            tier=tier,
+            actor=actor,
+        )
 
     @mcp.tool
     def mechanical_tool(
@@ -281,21 +310,26 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
             "set_variant",
             "mark_owned",
             "ack_packet",
+            "attach_datasheet_url",
+            "attach_datasheet_file",
+            "retire_component",
+            "list_packets",
+            "upsert_packet",
         ],
         params: dict[str, Any] | None = None,
         actor: str = "ai",
     ) -> dict[str, Any]:
-        """Inspect or update Electrical components, datasheets, limits, facts, circuit nets (including upsert_net and merge_nets), and compatibility warnings."""
+        """Inspect or update Electrical components, datasheets (including URL/file attachment), limits, facts, circuit nets (upsert_net/merge_nets with refdes), wire packets (raw/checksum), and compatibility warnings."""
         return await eng.electrical_action(project_id, action=action, params=params, actor=actor)
 
     @mcp.tool
     async def software_tool(
         project_id: str,
-        action: Literal["summary", "build", "run_tests", "set_autotest", "run_bench", "simulation_runs"],
+        action: Literal["summary", "build", "run_tests", "set_autotest", "run_bench", "simulation_runs", "list_packets", "upsert_packet"],
         params: dict[str, Any] | None = None,
         actor: str = "ai",
     ) -> dict[str, Any]:
-        """Inspect Software/Simulation devices and simulation runs, build/check code, run tests or bench, and toggle autotest."""
+        """Inspect Software/Simulation devices, wire packets, and simulation runs; build/check code; run tests (with optional test_filter) or bench; and toggle autotest."""
         return await eng.software_action(project_id, action=action, params=params, actor=actor)
 
     @mcp.tool
@@ -343,22 +377,49 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
     @mcp.tool
     def control_project(
         project_id: str,
-        action: Literal["pause", "resume", "retry", "set_limit", "waive_research", "save", "handoff", "close_asks", "set_scope", "set_shape", "disconnect", "provider_status"],
+        action: Literal["pause", "resume", "retry", "set_limit", "waive_research", "save", "handoff", "close_asks", "set_scope", "set_shape", "add_department", "remove_department", "disconnect", "provider_status"],
         params: dict[str, Any] | None = None,
         actor: str = "ai",
     ) -> dict[str, Any]:
-        """Control project execution: pause/resume, retry failed step, change spend limit, waive research, commit/handoff, close tool asks, set scope/shape, disconnect, or check AI provider key status."""
+        """Control project execution: pause/resume, retry failed step, change spend limit, waive research, commit/handoff, close tool asks, set scope/shape, add/remove departments, disconnect, or check AI provider key status."""
         return eng.control_project(project_id, action=action, params=params, actor=actor)
 
     @mcp.tool
     async def connections_tool(
-        action: Literal["list", "requests", "call", "approve_write", "reject_write", "set_trust"],
+        action: Literal["list", "requests", "call", "approve_write", "reject_write", "set_trust", "approve_connection", "reject_connection", "set_key", "remove"],
         project_id: str | None = None,
         params: dict[str, Any] | None = None,
         actor: str = "ai",
     ) -> dict[str, Any]:
-        """Manage external API/MCP connections (such as Fusion MCP): list connections, inspect or approve/reject queued write requests, call operations, or grant per-project trust."""
+        """Manage external API/MCP connections (such as Fusion MCP, Altium, Blender, Figma): list connections (with auth_fields & missing_keys), configure keys, approve/reject/remove connections, inspect or approve/reject queued write requests, call operations, or grant per-project trust."""
         return await eng.connections_action(project_id=project_id, action=action, params=params, actor=actor)
+
+    @mcp.tool
+    async def external_service_tool(
+        message: str,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Ask Reception's External Service to connect ANY external desktop or cloud app (Altium Designer, Blender, Figma, KiCad, SolidWorks, etc.) via an existing MCP/API, maintained stdio MCP, or a newly authored, security-reviewed & auto-connected local FastMCP bridge."""
+        return await eng.talk_external_service(message=message, project_id=project_id)
+
+    @mcp.tool
+    async def bridges_tool(
+        action: Literal["list", "inspect", "draft", "auto_connect", "set_auto_connect", "approve", "reject", "revoke"],
+        params: dict[str, Any] | None = None,
+        actor: str = "ai",
+    ) -> dict[str, Any]:
+        """Inspect, draft, auto-connect (when policy allows & checks pass), toggle auto-connect policy, approve, reject, or revoke custom local FastMCP app bridges."""
+        return await eng.bridges_action(action=action, params=params, actor=actor)
+
+    @mcp.tool
+    def workflow_tool(
+        project_id: str,
+        action: Literal["get", "set_policy", "list_directives", "save_directive", "remove_directive", "activity"],
+        params: dict[str, Any] | None = None,
+        actor: str = "ai",
+    ) -> dict[str, Any]:
+        """Inspect or author project workflow directives, autonomy policy, and live activity feed. Human directives carry highest authority and cannot be overwritten by agents."""
+        return eng.workflow_action(project_id, action=action, params=params, actor=actor)
 
     # ---- MCP Resources ----
 

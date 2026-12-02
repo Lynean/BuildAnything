@@ -314,7 +314,7 @@ def device_python(root: Path, device: str, install: bool = False) -> tuple[str, 
     return str(python), ""
 
 
-def run_tests(ledger: Ledger, root: Path, device: str, confirmed: bool, actor: Actor, timeout: int = 120) -> dict[str, Any]:
+def run_tests(ledger: Ledger, root: Path, device: str, confirmed: bool, actor: Actor, timeout: int = 120, test_filter: str = "") -> dict[str, Any]:
     """Runs agent-written tests on this computer, so a person must start it each time."""
     base = root / "firmware" / device
     if not confirmed:
@@ -329,8 +329,19 @@ def run_tests(ledger: Ledger, root: Path, device: str, confirmed: bool, actor: A
     if problem:
         return {"ok": False, "lines": [problem], "summary": problem}
     start = ["discover", "-v", "-s", "tests"] if (base / "tests").is_dir() and not list(base.glob("test_*.py")) else ["discover", "-v"]
+    filt = (test_filter or "").strip()
+    if filt:
+        cand = (base / filt.lstrip("/\\")).resolve()
+        if cand.is_file() and cand.suffix == ".py" and base.resolve() in cand.parents:
+            cmd = [python, "-m", "unittest", "-v", str(cand.relative_to(base.resolve()))]
+        elif filt.endswith(".py"):
+            cmd = [python, "-m", "unittest", *start, "-p", Path(filt).name]
+        else:
+            cmd = [python, "-m", "unittest", *start, "-k", filt]
+    else:
+        cmd = [python, "-m", "unittest", *start]
     try:
-        done = subprocess.run([python, "-m", "unittest", *start], cwd=base, capture_output=True, text=True, timeout=timeout, env={**conn.clean_environment(), "PYTHONPATH": str(base), "MPLBACKEND": "Agg"})
+        done = subprocess.run(cmd, cwd=base, capture_output=True, text=True, timeout=timeout, env={**conn.clean_environment(), "PYTHONPATH": str(base), "MPLBACKEND": "Agg"})
     except subprocess.TimeoutExpired:
         lines, ok = [f"The tests were stopped after {timeout} seconds."], False
     else:
@@ -344,6 +355,65 @@ def run_tests(ledger: Ledger, root: Path, device: str, confirmed: bool, actor: A
     else:
         debugging.open_or_repeat(ledger, "Tests failed", "\n".join(lines[-8:]), "code", Actor.system("software"), device=device, where=device)
     return {"ok": ok, "lines": lines, "summary": ran or ("Passed." if ok else "The tests didn't finish.")}
+
+
+def read_code_slice(root: Path, device: str, path: str, start_line: int = 1, end_line: int = 200) -> dict[str, Any]:
+    """Read a line-numbered slice of one file inside firmware/<device>/."""
+    folder = (root / "firmware" / device).resolve()
+    clean = path.strip().lstrip("/\\").replace("\\", "/")
+    target = (folder / clean).resolve()
+    if folder not in target.parents or not target.is_file() or not (target.suffix in (".c", ".cpp", ".h", ".ino") or fw.HOST_PATH.match(target.relative_to(folder).as_posix())):
+        return {"error": f"{path!r} is not a readable source file in firmware/{device}/."}
+    all_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    lo = max(1, int(start_line))
+    hi = min(len(all_lines), max(lo, int(end_line)))
+    numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(all_lines[lo - 1 : hi], lo))
+    return {
+        "path": target.relative_to(folder).as_posix(),
+        "total_lines": len(all_lines),
+        "start_line": lo,
+        "end_line": hi,
+        "truncated": hi < len(all_lines) or len(numbered) > 24_000,
+        "text": numbered[:24_000],
+    }
+
+
+def patch_file(
+    ledger: Ledger,
+    root: Path,
+    device: str,
+    path: str,
+    old_text: str,
+    new_text: str,
+    actor: Actor,
+    test_filter: str = "",
+) -> dict[str, Any]:
+    """Apply a single surgical exact-match patch to a file in firmware/<device>/ without spawning a nested code-writer agent."""
+    if not fw.is_computer(root, device):
+        return {"ok": False, "error": f"firmware/{device}/ is not an existing computer program."}
+    edited, problems = apply_edits(root, device, [EditOut(path=path, find=old_text, replace=new_text)])
+    if problems or not edited:
+        return {"ok": False, "errors": problems or ["No edit applied."]}
+    base = root / "firmware" / device
+    backup = {p: (base / p).read_text(encoding="utf-8") for p in edited if (base / p).is_file()}
+    for rel, text in edited.items():
+        (base / rel).write_text(text, encoding="utf-8", newline="\n")
+    starting = import_check(root, device)
+    if starting:
+        for rel, text in backup.items():
+            (base / rel).write_text(text, encoding="utf-8", newline="\n")
+        return {"ok": False, "errors": starting, "restored": True}
+    written = sorted(edited)
+    result = build(root, device)
+    ledger.append(actor, "firmware.generated", device=device, files=written, ok=result["ok"], ran=True, patched=True)
+    out: dict[str, Any] = {"ok": bool(result["ok"]), "written": written, "build": result}
+    if autotest_allowed(ledger, device) and any(p.endswith(".py") for p in written):
+        run = run_tests(ledger, root, device, True, Actor.system("software"), test_filter=test_filter)
+        out["tests"] = run["summary"]
+        if not run["ok"] and not run.get("no_tests"):
+            out["ok"] = False
+            out["test_failures"] = run["lines"][-25:]
+    return out
 
 
 def setup_view(state_events: list[dict[str, Any]], device: str) -> dict[str, Any]:
@@ -472,6 +542,7 @@ def _installs_system_wide(command: list[str]) -> str:
     return ""
 
 
+PYTHON_INVOKERS = {"python", "python3", "py", "python.exe"}
 SHELLS = {"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "bash", "bash.exe", "sh", "zsh", "wsl", "wsl.exe"}
 SKIP_SCAN = {".venv", "__pycache__", "ledger", "node_modules", ".gradle", "build", ".git"}
 
@@ -497,12 +568,15 @@ def run_command(ledger: Ledger, root: Path, device: str, command: list[str], act
     if system_wide:
         raise SoftwareError(f"Not run: {system_wide}. Ask Reception with request_tool, and Internal Service will propose it for the person to approve.")
     local = (base / first).resolve()
+    is_python = first.lower() in PYTHON_INVOKERS
     python = None
-    if (base / "requirements.txt").exists() or first.endswith(".py"):
+    if (base / "requirements.txt").exists() or first.endswith(".py") or is_python:
         python, problem = device_python(root, device, install=True)
         if problem:
             return {"ok": False, "output": problem}
-    if first.endswith(".py"):
+    if is_python:
+        argv = [python or sys.executable, *rest]
+    elif first.endswith(".py"):
         if not local.is_file() or base not in local.parents:
             raise SoftwareError(f"{first} isn't one of this program's files in firmware/{device}/.")
         argv = [python or sys.executable, str(local), *rest]
@@ -521,7 +595,14 @@ def run_command(ledger: Ledger, root: Path, device: str, command: list[str], act
     else:
         if first.lower() in SHELLS or "/" in first:
             raise SoftwareError("Run a build tool or one of the program's own scripts directly, not a shell. Put several steps in a script in the program's folder.")
-        found = conn.which(first)
+        venv_bin = Path(python).parent if python else (root / ".venv" / ("Scripts" if os.name == "nt" else "bin"))
+        venv_tool = None
+        if venv_bin.is_dir():
+            for cand in (venv_bin / first, venv_bin / f"{first}.exe", venv_bin / f"{first}.cmd"):
+                if cand.is_file():
+                    venv_tool = str(cand)
+                    break
+        found = venv_tool or conn.which(first)
         if not found:
             return {"ok": False, "missing_program": first, "output": f"{first} isn't installed on this computer, or isn't on its PATH. Ask Reception with request_tool to have it set up (say exactly which program and version the build needs), and carry on with what you can."}
         argv = [found, *rest]
@@ -600,7 +681,7 @@ def cad_brief(root: Path) -> str:
     return "\n".join(lines)[:9000]
 
 
-async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, goal: str) -> dict[str, Any]:
+async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, goal: str, test_filter: str = "") -> dict[str, Any]:
     from . import deliverables
 
     state: ProjectState = ledger.state()
@@ -613,12 +694,31 @@ async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, go
     read_tools = [search_open_source, fw.code_reader(root, device), deliverables.tools(ledger)[1]]
     saved_paths: set[str] = set()  # blocks kept from attempts that partly passed
     held_back: list[str] = []
+    history: list[Any] = []
+    use_history = isinstance(gateway, Gateway) and hasattr(gateway, "run_with_history")
     for attempt in range(3):
         attempts += 1
-        output: SoftwareOut = await gateway.run(
-            agent="software", output_type=SoftwareOut, tools=read_tools, request_limit=16,
-            values={"device": device, "goal": goal, "packets": itf.summary_for_agents(state), "current_code": fw.outline_code(root, device, goal), "components": sorted(fw.component_names(state)), "cad_model": cad_brief(root), "feedback": feedback},
-        )
+        if use_history and attempt > 0 and history:
+            output, history = await gateway.run_with_history(
+                agent="software",
+                input_items=[*history, {"role": "user", "content": feedback}],
+                output_type=SoftwareOut,
+                tools=read_tools,
+                request_limit=12,
+            )
+        elif use_history:
+            output, history = await gateway.run_with_history(
+                agent="software",
+                output_type=SoftwareOut,
+                tools=read_tools,
+                request_limit=12,
+                values={"device": device, "goal": goal, "packets": itf.summary_for_agents(state), "current_code": fw.outline_code(root, device, goal), "components": sorted(fw.component_names(state)), "cad_model": cad_brief(root), "feedback": feedback},
+            )
+        else:
+            output = await gateway.run(
+                agent="software", output_type=SoftwareOut, tools=read_tools, request_limit=12,
+                values={"device": device, "goal": goal, "packets": itf.summary_for_agents(state), "current_code": fw.outline_code(root, device, goal), "components": sorted(fw.component_names(state)), "cad_model": cad_brief(root), "feedback": feedback},
+            )
         merged, kept_problems = await asyncio.to_thread(fw.merge_unchanged, root, device, fw.normalize_paths(device, output.files))
         output = output.model_copy(update={"files": merged})
         edited, edit_problems = await asyncio.to_thread(apply_edits, root, device, output.edits)
@@ -676,7 +776,7 @@ async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, go
                 continue
         if autotest_allowed(ledger, device) and not tested and attempt < 2 and list((root / "firmware" / device).glob("*.py")):
             tested = True
-            run = await asyncio.to_thread(run_tests, ledger, root, device, True, Actor.system("software"))
+            run = await asyncio.to_thread(run_tests, ledger, root, device, True, Actor.system("software"), 120, test_filter)
             test_summary = run["summary"]
             if not run["ok"]:
                 feedback = "The program's tests failed after this write. Fix the code, or a test that demands something that doesn't exist yet (skip it with the reason):\n" + "\n".join(run["lines"][-25:])

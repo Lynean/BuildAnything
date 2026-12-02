@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import keyword
 import re
 import shutil
@@ -329,6 +330,30 @@ def _uses(source: dict[str, str], name: str, action: str, serial: bool) -> bool:
     return False
 
 
+def _alias_sources(root: Path, device: str) -> list[dict[str, str]]:
+    """Find any sibling device folder whose device.json explicitly declares `simulates: [..., device, ...]`."""
+    fw_root = root / "firmware"
+    if not fw_root.is_dir():
+        return []
+    out: list[dict[str, str]] = []
+    for folder in sorted(fw_root.iterdir()):
+        if not folder.is_dir() or folder.name == device:
+            continue
+        meta = folder / "device.json"
+        if not meta.is_file():
+            continue
+        try:
+            info = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        sims = info.get("simulates")
+        if isinstance(sims, list) and device in [str(x).strip() for x in sims]:
+            src = _device_source(root, folder.name)
+            if src:
+                out.append(src)
+    return out
+
+
 def unwired(root: Path, state: ProjectState, only: str | None = None) -> list[str]:
     """A packet that's defined but never sent or read does nothing, even if everything compiles."""
     out = []
@@ -338,9 +363,14 @@ def unwired(root: Path, state: ProjectState, only: str | None = None) -> list[st
             if only and device != only:
                 continue
             source = _device_source(root, device)
-            if not source:
+            if source and _uses(source, packet["name"], action, serial):
+                continue
+            aliases = _alias_sources(root, device)
+            if any(_uses(src, packet["name"], action, serial) for src in aliases):
+                continue
+            if not source and not aliases:
                 out.append(f"{device} has no code yet to {verb} {packet['name']}.")
-            elif not _uses(source, packet["name"], action, serial):
+            else:
                 out.append(f"{device}'s code doesn't {verb} {packet['name']} yet" + (" over the serial link." if serial else "."))
     return out
 
@@ -661,6 +691,8 @@ class PacketOut(BaseModel):
     producer: str
     consumers: list[str]
     chunked: bool
+    raw: bool = Field(default=False, description="Set True for standard wire formats like BLE HID reports, I2C registers or CAN payloads that must not have BuildAnything's 2-byte prefix or CRC16")
+    checksum: bool | None = Field(default=None, description="Override CRC16 checksum (defaults to True for framed packets and False for raw packets)")
     note: str
     fields: list[FieldOut]
 
@@ -683,7 +715,12 @@ def definition_from(output: PacketOut) -> dict[str, Any]:
     transport: dict[str, Any] = {"type": output.transport_type}
     if output.port:
         transport["port"] = output.port
-    return {"name": output.name, "id": output.id, "transport": transport, "rate_hz": output.rate_hz, "endianness": output.endianness, "producer": output.producer, "consumers": output.consumers, "chunked": output.chunked, "note": output.note, "fields": fields}
+    out: dict[str, Any] = {"name": output.name, "id": output.id, "transport": transport, "rate_hz": output.rate_hz, "endianness": output.endianness, "producer": output.producer, "consumers": output.consumers, "chunked": output.chunked, "note": output.note, "fields": fields}
+    if output.raw:
+        out["raw"] = True
+    if output.checksum is not None:
+        out["checksum"] = output.checksum
+    return out
 
 
 def summary_for_agents(state: ProjectState) -> str:

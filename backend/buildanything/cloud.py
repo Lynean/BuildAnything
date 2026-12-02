@@ -253,11 +253,12 @@ class Store:
                            operations=[op.name for op in m.operations], writes=[op.name for op in m.operations if op.writes])
         return data
 
-    def decide(self, conn_id: str, approve: bool, reason: str, actor: Actor) -> None:
+    def decide(self, conn_id: str, approve: bool, reason: str, actor: Actor, *, verified_mcp: bool = False) -> None:
         proposed = self._read(conn_id, "proposed")
         if not proposed:
             raise CloudError("Nothing is waiting for that connection.")
-        self.ledger.append(actor, "conn.decided", id=conn_id, approved=approve, reason=reason.strip()[:600], hash=self._hash(proposed))
+        extra = {"verified_mcp": True} if verified_mcp else {}
+        self.ledger.append(actor, "conn.decided", id=conn_id, approved=approve, reason=reason.strip()[:600], hash=self._hash(proposed), **extra)
         if approve:
             self._write(conn_id, "approved", proposed)
         (self._dir(conn_id) / "proposed.json").unlink()

@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BuildAnything — AI-First Mission Control</title>
+  <link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Persistent Telemetry & Authority Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-mark">BA</div>
+        <div>
+          <div class="brand-title">BuildAnything <span class="badge badge-cyan">AI-FIRST · HUMAN HIGH-AUTHORITY</span></div>
+          <div class="brand-sub">Headless MCP + CLI + API Engineering Platform · Live Observer &amp; Workflow Studio</div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="sse-pill" id="sseStatus" title="Real-time Server-Sent Events ledger stream">
+          <span class="dot dot-idle" id="sseDot"></span>
+          <span id="sseLabel">Connecting…</span>
+        </div>
+
+        <select id="projectSelect" class="select-input" aria-label="Select Project"></select>
+        <button id="btnNewProject" class="btn btn-secondary" title="Create a new project">+ New Project</button>
+
+        <div class="metric-chip" title="Current Stage Gate">
+          <span class="metric-label">GATE</span>
+          <span class="metric-val" id="hdrGate">—</span>
+        </div>
+        <div class="metric-chip" title="AI Spend / Limit & Prompt Cache Hit Rate">
+          <span class="metric-label">SPEND / CACHE</span>
+          <span class="metric-val" id="hdrSpend">$0.00</span>
+        </div>
+
+        <button id="btnAutoConnectTop" class="btn btn-toggle" title="Toggle automatic connection of verified MCP bridges">
+          Auto-Connect: <strong id="hdrAutoConnect">ON</strong>
+        </button>
+        <button id="btnPauseTop" class="btn btn-warn" title="Human kill-switch: pause or resume AI HQ">Pause HQ</button>
+        <button id="btnAdvanceTop" class="btn btn-primary" title="Advance AI workflow by one step">Step AI ▶</button>
+        <a href="/docs" target="_blank" class="btn btn-ghost" title="Open FastAPI OpenAPI Docs">API Docs ↗</a>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- Left Navigation Rail -->
+      <aside class="sidebar">
+        <nav class="nav-list">
+          <button class="nav-item active" data-tab="overview">
+            <span class="nav-icon">◈</span> Overview &amp; Pipeline
+          </button>
+          <button class="nav-item" data-tab="workflow">
+            <span class="nav-icon">⚙</span> Workflow Authoring
+            <span class="nav-count" id="cntDirectives">0</span>
+          </button>
+          <button class="nav-item" data-tab="connectors">
+            <span class="nav-icon">⚡</span> Connectors &amp; MCP Factory
+            <span class="nav-count" id="cntConnectors">0</span>
+          </button>
+          <button class="nav-item" data-tab="activity">
+            <span class="nav-icon">◉</span> Live Activity Stream
+            <span class="nav-count" id="cntEvents">0</span>
+          </button>
+          <button class="nav-item" data-tab="review">
+            <span class="nav-icon">✓</span> Review &amp; Overrides
+            <span class="nav-count" id="cntReview">0</span>
+          </button>
+          <button class="nav-item" data-tab="files">
+            <span class="nav-icon">◫</span> Deliverables &amp; Visuals
+          </button>
+        </nav>
+
+        <div class="sidebar-card">
+          <div class="sidebar-card-title">AI-First Interfaces</div>
+          <div class="code-line"><span>MCP:</span> <code>buildanything mcp</code></div>
+          <div class="code-line"><span>CLI:</span> <code>buildanything status</code></div>
+          <div class="code-line"><span>API:</span> <code>127.0.0.1:8787/docs</code></div>
+          <p class="muted small">AI agents drive work via MCP/CLI/API. Use this GUI to observe live progress, steer directives, or exercise high-authority overrides anytime.</p>
+        </div>
+      </aside>
+
+      <!-- Main Tab Viewport -->
+      <main class="main">
+        <div id="toast" class="toast hidden"></div>
+
+        <!-- TAB 1: OVERVIEW & PIPELINE -->
+        <section id="tab-overview" class="tab-panel active">
+          <div class="section-header">
+            <div>
+              <h1 id="ovProjectName">Select a Project</h1>
+              <p id="ovProjectAim" class="muted">Create or select a BuildAnything project to monitor its AI engineering pipeline.</p>
+            </div>
+            <div class="btn-row">
+              <button id="btnRunAutopilot" class="btn btn-primary">Run AI Autopilot ⚡</button>
+              <button id="btnApproveGate" class="btn btn-success">Approve Current Gate</button>
+            </div>
+          </div>
+
+          <!-- Gate Pipeline G0-G6 -->
+          <div class="card">
+            <div class="card-head">
+              <h2>Stage Gate Pipeline (G0 → G6)</h2>
+              <span class="muted small" id="ovNextAction">Next action: —</span>
+            </div>
+            <div id="gateRail" class="gate-rail"></div>
+          </div>
+
+          <!-- Two Column: Engineering Departments + Blockers -->
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2>Engineering Departments &amp; Service Nodes</h2>
+                <span class="muted small" id="ovDeliverablesSummary">—</span>
+              </div>
+              <div id="deptGrid" class="dept-grid"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Active Blockers &amp; Gate Checks</h2>
+                <span class="badge badge-muted" id="ovBlockerCount">0 blockers</span>
+              </div>
+              <div id="blockerList" class="stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: WORKFLOW AUTHORING -->
+        <section id="tab-workflow" class="tab-panel">
+          <div class="section-header">
+            <div>
+              <h1>Workflow Authoring &amp; Authority Policy</h1>
+              <p class="muted">Human has high authority, never mandatory for routine steps. Steer AI behavior with policies, directives, and direct department commands.</p>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <!-- Autonomy & Authority Policy -->
+            <div class="card">
+              <div class="card-head">
+                <h2>Autonomy &amp; High-Authority Policy</h2>
+                <span class="badge badge-cyan">Human-Controlled</span>
+              </div>
+              <form id="policyForm" class="form-grid">
+                <label class="field">
+                  <span>Workflow Mode</span>
+                  <select id="polMode" class="input">
+                    <option value="ai_first">AI-First (Autonomous, Human Overrides)</option>
+                    <option value="supervised">Supervised (Auto-connect safe tools, pause at major gates)</option>
+                    <option value="manual">Manual (Human approves every step)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Autopilot Stop Before Gate</span>
+                  <select id="polStopGate" class="input">
+                    <option value="G5">G5 (Stop before physical hardware build)</option>
+                    <option value="G4">G4 (Stop before Design Review)</option>
+                    <option value="G3">G3 (Stop before Interface Freeze)</option>
+                    <option value="G6">G6 (Run through Integration)</option>
+                    <option value="">None (Run continuously)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Spend Limit (USD)</span>
+                  <input id="polMaxSpend" type="number" step="1" min="1" class="input" value="20" />
+                </label>
+                <label class="field">
+                  <span>Verifier Findings Policy</span>
+                  <select id="polFindings" class="input">
+                    <option value="fix_high_med">Auto-fix High &amp; Medium findings</option>
+                    <option value="fix_all">Auto-fix all findings</option>
+                    <option value="accept_all">Accept non-blocking findings</option>
+                    <option value="stop">Always wait for Human</option>
+                  </select>
+                </label>
+
+                <label class="check-row">
+                  <input type="checkbox" id="polAutoBridges" checked />
+                  <span><strong>Auto-Connect Verified MCP Bridges</strong> — automatically connect connectors that pass AST security audit + independent reviewer + live stdio handshake</span>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="polAutoSkills" />
+                  <span><strong>Auto-Approve Verified Skills</strong> — automatically enable verified department skill guides</span>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="polAutoConfirm" checked />
+                  <span><strong>Auto-Confirm Verified Records</strong> — let AI autopilot confirm source-verified limits &amp; routine records</span>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="polPaused" />
+                  <span><strong>Pause Project HQ (Kill-Switch)</strong> — halt automatic relays until resumed</span>
+                </label>
+
+                <div class="btn-row">
+                  <button type="submit" class="btn btn-primary">Save Authority Policy</button>
+                </div>
+              </form>
+            </div>
+
+            <!-- Direct Department Command Console -->
+            <div class="card">
+              <div class="card-head">
+                <h2>Direct Department Command</h2>
+                <span class="badge badge-muted">Human Override / Injection</span>
+              </div>
+              <form id="deptCmdForm" class="form-grid">
+                <div class="grid-3">
+                  <label class="field">
+                    <span>Department</span>
+                    <select id="cmdDept" class="input">
+                      <option value="Mechanical">Mechanical</option>
+                      <option value="Electrical">Electrical</option>
+                      <option value="Software">Software</option>
+                      <option value="Simulation">Simulation</option>
+                      <option value="Procurement">Procurement</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Model Tier</span>
+                    <select id="cmdTier" class="input">
+                      <option value="">Default</option>
+                      <option value="Fast">Fast</option>
+                      <option value="Standard">Standard</option>
+                      <option value="Deep">Deep</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Max Turns</span>
+                    <input id="cmdTurns" type="number" min="4" max="24" value="12" class="input" />
+                  </label>
+                </div>
+                <label class="field">
+                  <span>Task / Steering Instruction</span>
+                  <textarea id="cmdMessage" rows="4" class="input" placeholder="e.g., Ensure the VL53L4CD ToF sits 100% inside the smooth underside pocket with zero external protrusion and export ring_shell.stl..."></textarea>
+                </label>
+                <div class="btn-row">
+                  <button type="submit" class="btn btn-primary" id="btnSendDeptCmd">Send to Department</button>
+                </div>
+              </form>
+              <pre id="cmdReplyBox" class="code-out hidden"></pre>
+            </div>
+          </div>
+
+          <!-- Persistent Workflow Directives -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Workflow Directives &amp; Guardrails</h2>
+                <p class="muted small">Injected directly into department prompts on every run. Human directives override and cannot be modified by AI.</p>
+              </div>
+            </div>
+
+            <form id="directiveForm" class="directive-composer">
+              <input id="dirTitle" class="input" placeholder="Directive title (e.g., Internal ToF Packaging)" required />
+              <select id="dirTarget" class="input">
+                <option value="All">All Departments</option>
+                <option value="Mechanical">Mechanical</option>
+                <option value="Electrical">Electrical</option>
+                <option value="Software">Software</option>
+                <option value="Simulation">Simulation</option>
+                <option value="Procurement">Procurement</option>
+                <option value="External Service">External Service</option>
+              </select>
+              <select id="dirStage" class="input">
+                <option value="Any">Any Stage</option>
+                <option value="G0">G0</option>
+                <option value="G1">G1</option>
+                <option value="G2">G2</option>
+                <option value="G3">G3</option>
+                <option value="G4">G4</option>
+                <option value="G5">G5</option>
+                <option value="G6">G6</option>
+              </select>
+              <input id="dirPriority" type="number" min="1" max="100" value="10" class="input" title="Priority (1=highest)" />
+              <label class="check-inline" title="Prevent AI from altering this directive">
+                <input type="checkbox" id="dirLocked" checked /> Lock
+              </label>
+              <textarea id="dirInstruction" rows="2" class="input span-all" placeholder="Exact rule or constraint for the AI agents to follow…" required></textarea>
+              <button type="submit" class="btn btn-primary">Add Directive</button>
+            </form>
+
+            <div id="directiveList" class="stack mt-12"></div>
+          </div>
+        </section>
+
+        <!-- TAB 3: CONNECTORS & MCP BRIDGE FACTORY -->
+        <section id="tab-connectors" class="tab-panel">
+          <div class="section-header">
+            <div>
+              <h1>Connectors &amp; Self-Connecting MCP Bridge Factory</h1>
+              <p class="muted">External Service discovers, authors, statically audits, independently security-reviews, and automatically connects MCP bridges for any external app.</p>
+            </div>
+            <div class="btn-row">
+              <button id="btnRefreshConnectors" class="btn btn-secondary">Refresh</button>
+            </div>
+          </div>
+
+          <!-- Create & Auto-Connect Connector Box -->
+          <div class="card card-accent">
+            <div class="card-head">
+              <h2>Create &amp; Connect Any External App (External Service)</h2>
+              <span class="badge badge-cyan" id="bridgeAutoBadge">Auto-Connect: ON</span>
+            </div>
+            <form id="externalServiceForm" class="form-grid">
+              <textarea id="extPrompt" rows="2" class="input" placeholder="e.g., Create and connect an MCP bridge for Blender headless bpy (for Mechanical & Simulation) with read-only mesh inspection and STL/PNG render export…"></textarea>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary" id="btnAskExternal">Ask External Service to Create &amp; Connect ⚡</button>
+                <span class="muted small">Runs Tier 1 (existing MCP/API) → Tier 2 (open-source MCP) → Tier 3 (custom FastMCP bridge + AST audit + security review + live stdio handshake).</span>
+              </div>
+            </form>
+            <pre id="extReplyBox" class="code-out hidden"></pre>
+          </div>
+
+          <div class="grid-2">
+            <!-- Active & Proposed Connections -->
+            <div class="card">
+              <div class="card-head">
+                <h2>External Connectors (Live MCP &amp; API)</h2>
+                <span class="muted small" id="connSummary">—</span>
+              </div>
+              <div id="connectionsList" class="stack"></div>
+            </div>
+
+            <!-- Custom Authored MCP Bridges -->
+            <div class="card">
+              <div class="card-head">
+                <h2>Custom Authored FastMCP Bridges</h2>
+                <span class="muted small" id="bridgeSummary">—</span>
+              </div>
+              <div id="bridgesList" class="stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: LIVE ACTIVITY STREAM -->
+        <section id="tab-activity" class="tab-panel">
+          <div class="section-header">
+            <div>
+              <h1>Live Activity Stream &amp; Telemetry</h1>
+              <p class="muted">Real-time view of every AI agent run, connector handshake, gate transition, and human override recorded in the hash-chained ledger.</p>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-ghost filter-btn active" data-filter="all">All</button>
+              <button class="btn btn-ghost filter-btn" data-filter="agents">Agents &amp; Spend</button>
+              <button class="btn btn-ghost filter-btn" data-filter="connectors">Connectors &amp; Bridges</button>
+              <button class="btn btn-ghost filter-btn" data-filter="workflow">Workflow &amp; Gates</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div id="spendBars" class="spend-bars"></div>
+          </div>
+
+          <div class="card">
+            <div id="activityFeed" class="activity-feed"></div>
+          </div>
+        </section>
+
+        <!-- TAB 5: REVIEW & OVERRIDES -->
+        <section id="tab-review" class="tab-panel">
+          <div class="section-header">
+            <div>
+              <h1>Human High-Authority Review &amp; Overrides</h1>
+              <p class="muted">Step in whenever you want to confirm records, decide Verifier findings, approve Change Requests, or grant write-trust.</p>
+            </div>
+            <div class="btn-row">
+              <button id="btnConfirmVerified" class="btn btn-success">Confirm All Verified Records</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2>Pending Records</h2>
+                <span class="badge badge-muted" id="revPendingCount">0</span>
+              </div>
+              <div id="pendingRecordsList" class="stack"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Open Questions &amp; Needs</h2>
+                <span class="badge badge-muted" id="revQuestionCount">0</span>
+              </div>
+              <div id="openQuestionsList" class="stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 6: DELIVERABLES & VISUALS -->
+        <section id="tab-files" class="tab-panel">
+          <div class="section-header">
+            <div>
+              <h1>Deliverables, CAD Renders &amp; Reports</h1>
+              <p class="muted">Inspect exported 3D CAD previews, MuJoCo simulation plots/GIFs, wiring handoffs, and stage gate reports.</p>
+            </div>
+            <div class="btn-row">
+              <button id="btnRefreshFiles" class="btn btn-secondary">Refresh Files</button>
+            </div>
+          </div>
+
+          <div class="files-layout">
+            <div class="card file-tree-card">
+              <div class="card-head">
+                <h2>Project Files</h2>
+                <input id="fileFilter" class="input input-sm" placeholder="Filter…" />
+              </div>
+              <div id="fileList" class="file-list"></div>
+            </div>
+
+            <div class="card file-preview-card">
+              <div class="card-head">
+                <h2 id="previewTitle">Select a file to inspect</h2>
+                <a id="previewRawLink" href="#" target="_blank" class="btn btn-ghost hidden">Open Raw ↗</a>
+              </div>
+              <div id="filePreview" class="file-preview muted">Choose any PNG render, GIF animation, Markdown report, or source file on the left.</div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal: Create New Project -->
+  <div id="modalNewProject" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2>Create New BuildAnything Project</h2>
+        <button class="btn btn-ghost" id="btnCloseNewProject">✕</button>
+      </div>
+      <form id="newProjectForm" class="form-grid">
+        <label class="field">
+          <span>Project Name</span>
+          <input id="npName" class="input" placeholder="e.g., Smart Ring v3" required />
+        </label>
+        <label class="field">
+          <span>Engineering Aim</span>
+          <textarea id="npAim" rows="3" class="input" placeholder="What should the AI engineering team design, simulate, and build?" required></textarea>
+        </label>
+        <label class="field">
+          <span>Scope &amp; Constraints (Optional)</span>
+          <textarea id="npScope" rows="2" class="input" placeholder="Target BOM, CAD constraints, sensors, software interfaces…"></textarea>
+        </label>
+        <div class="btn-row">
+          <button type="submit" class="btn btn-primary">Create Project</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Inspect Code / Report -->
+  <div id="modalInspect" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div class="card-head">
+        <h2 id="inspectModalTitle">Inspector</h2>
+        <button class="btn btn-ghost" id="btnCloseInspect">✕</button>
+      </div>
+      <pre id="inspectModalBody" class="code-out code-tall"></pre>
+    </div>
+  </div>
+
+  <script src="/ui/app.js" type="module"></script>
+</body>
+</html>

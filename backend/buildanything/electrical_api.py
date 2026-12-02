@@ -28,6 +28,7 @@ class Member(BaseModel):
     component: str
     pin: str
     role: Literal["power_in", "power_out", "gnd", "input", "output", "io", "pullup"]
+    refdes: str | None = None
     current_ma: float | None = None
     address: str | None = None
     is_controller: bool = False

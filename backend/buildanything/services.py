@@ -32,7 +32,7 @@ from .ledger import Actor, Ledger, LedgerError
 
 GROUPS = {
     "cloud": ("External Service", "Cloud", "API keys, online services and MCP servers"),
-    "app": ("External Service", "App", "Desktop programs the agents drive with scripts"),
+    "app": ("External Service", "App", "Desktop apps connected via MCP bridges, add-ins, or Scripts"),
     "platform": ("Internal Service", "Platform", "What the BuildAnything app itself carries"),
     "project": ("Internal Service", "Project", "What this project needs on this computer"),
 }

@@ -149,15 +149,24 @@ _EE_ENVELOPE_GROUPS = (
     re.compile(r"\b(enclosure)\b", re.I),
     re.compile(r"\b(camera(\s+module)?|webcam)\b", re.I),
     re.compile(r"\b(power\s+switch|cutoff\s+switch|e-?stop|fuse\s+holder)\b", re.I),
+    re.compile(r"\b(imu|inertial|accelerometer|gyroscope|thermistor|temperature\s+sensor|tof|time[- ]of[- ]flight)\b", re.I),
+    re.compile(r"\b(usb[- ]?c|receptacle|connector|header|pogo)\b", re.I),
+    re.compile(r"\b(tactile|push[- ]?button|switches?)\b", re.I),
+    re.compile(r"\b(ble|bluetooth|wi-?fi|rf|radio)\s+module\b", re.I),
 )
 
 
 def _covered_by_electrical(part: dict[str, Any], state: ProjectState, confirmed: list[dict[str, Any]]) -> bool:
-    """Whole-product CAD puts bought electrical envelopes (motors, controller, PSU, camera, enclosure) on the
-    Mechanical parts list so fits are checked; don't double-count them on the buying list once Electrical has
+    """Whole-product CAD puts bought electrical envelopes (motors, controller, PSU, sensors, connectors, switches)
+    on the Mechanical parts list so fits are checked; don't double-count them on the buying list once Electrical has
     confirmed a real component for that role."""
     if not confirmed:
         return False
+    explicit = str(part["fields"].get("covers_component") or part["fields"].get("electrical_component") or "").strip().lower()
+    if explicit:
+        for c in confirmed:
+            if c["id"].lower() == explicit or str(c["fields"].get("part_number", "")).strip().lower() == explicit:
+                return True
     pname = str(part["fields"].get("name", ""))
     ee_texts = [f"{c['fields'].get('part_number', '')} {c['fields'].get('role', '')} {_fills(state, c)}" for c in confirmed]
     for pattern in _EE_ENVELOPE_GROUPS:

@@ -1144,7 +1144,60 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
             """Read-only: the programs and toolchains the person approved, whether each is installed now, and how it's installed."""
             return [t for t in reception.catalog_view(services_context(), True) if t.get("custom")]
 
-        tools = [open_asks] + ([project_environment, propose_install, check_program, programs, search_winget, propose_tool] if side == "internal" else [read_example, WebSearchTool(), open_web_page, write_skill, send_guidance, mcp_server_tools, propose_connection, connections, call_service])
+        def list_mcp_bridges() -> list[dict[str, Any]]:
+            """List custom local MCP bridges (proposed, approved, rejected)."""
+            from . import mcp_bridges
+
+            return mcp_bridges.listing(app_ledger)
+
+        async def create_mcp_bridge(
+            bridge_id: str,
+            app_name: str,
+            departments: list[str],
+            goal: str,
+            docs_notes: str = "",
+            sources: list[str] | None = None,
+            answers: str = "",
+        ) -> dict[str, Any]:
+            """Author, statically audit, and independently security-review a custom local FastMCP stdio bridge for ANY desktop or cloud app (Altium, Blender, Figma, KiCad, SolidWorks, etc.). Waits for human approval before running."""
+            from . import mcp_bridges
+
+            try:
+                res = await mcp_bridges.author_and_propose_bridge(
+                    app_ledger,
+                    gateway(led),
+                    bridge_id=bridge_id,
+                    app_name=app_name,
+                    departments=departments,
+                    goal=goal,
+                    docs_notes=docs_notes,
+                    sources=sources or sorted(opened),
+                    actor=Actor.agent(f"{side}_service"),
+                    store=cloud_store,
+                    auto_connect=True,
+                    verify_live=True,
+                )
+                if answers.strip():
+                    reception.link_answers(app_ledger, "mcp_bridge", bridge_id, answers)
+                return {
+                    "ok": True,
+                    "id": res["id"],
+                    "verified": res.get("verified", False),
+                    "auto_connected": res.get("auto_connected", False),
+                    "audit": res.get("audit"),
+                    "review": res.get("review"),
+                    "tools": res.get("tools", []),
+                    "auth_fields": res.get("auth_fields", []),
+                    "status": res.get("status", "waiting_for_human_approval"),
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": str(exc)}
+
+        tools = [open_asks] + (
+            [project_environment, propose_install, check_program, programs, search_winget, propose_tool]
+            if side == "internal"
+            else [read_example, WebSearchTool(), open_web_page, software.search_open_source, write_skill, send_guidance, mcp_server_tools, propose_connection, create_mcp_bridge, list_mcp_bridges, connections, call_service]
+        )
         threaded = tools
         earlier = hq.remembered([{"role": m["role"], "text": m["text"][:600]} for m in (e["data"] for e in app_ledger.events() if e["kind"] == "service.message" and e["data"]["side"] == side)])
         state = led.state()
@@ -1163,6 +1216,200 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
         app_ledger.append(Actor.agent(f"{side}_service"), "service.message", side=side, role="agent", text=str(reply)[:6000])
         led.append(Actor.system("reception"), "service.chat", side=side, message=message[:2000], reply=str(reply)[:3000])  # the project pays for it, so its story shows it
         return service_messages(side)
+
+    @app.get("/api/services/bridges")
+    def list_bridges_route() -> dict[str, Any]:
+        from . import mcp_bridges
+
+        return {
+            "bridges": mcp_bridges.listing(app_ledger),
+            "auto_connect": mcp_bridges.auto_enabled(app_ledger),
+        }
+
+    @app.post("/api/services/bridges/auto-connect")
+    def set_bridges_auto_connect_route(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from . import mcp_bridges
+
+        on = mcp_bridges.set_auto_connect(app_ledger, bool(body.get("on", True)), Actor.human())
+        return {"auto_connect": on, "bridges": mcp_bridges.listing(app_ledger)}
+
+    @app.post("/api/services/bridges/{bridge_id}/decide")
+    async def decide_bridge_route(bridge_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        from . import mcp_bridges
+
+        try:
+            return await mcp_bridges.decide_bridge(
+                app_ledger,
+                cloud_store,
+                bridge_id,
+                approve=bool(body.get("approve", True)),
+                reason=str(body.get("reason", "")),
+                actor=Actor.human(),
+                verify_live=bool(body.get("verify_live", True)),
+            )
+        except (mcp_bridges.BridgeError, cloud.CloudError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/services/bridges/{bridge_id}/auto-connect")
+    async def auto_connect_bridge_route(bridge_id: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        from . import mcp_bridges
+
+        try:
+            return await mcp_bridges.auto_connect_bridge(
+                app_ledger,
+                cloud_store,
+                bridge_id,
+                verify_live=bool(body.get("verify_live", True)),
+            )
+        except (mcp_bridges.BridgeError, cloud.CloudError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/services/bridges/{bridge_id}/revoke")
+    def revoke_bridge_route(bridge_id: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        from . import mcp_bridges
+
+        try:
+            return mcp_bridges.revoke_bridge(
+                app_ledger,
+                cloud_store,
+                bridge_id,
+                str(body.get("reason", "Revoked by human override.")),
+                Actor.human(),
+            )
+        except (mcp_bridges.BridgeError, cloud.CloudError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/services/external")
+    async def talk_external_service_route(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        msg = str(body.get("message", "")).strip()
+        pid = body.get("project_id") or None
+        if not msg:
+            raise HTTPException(400, "message is required.")
+        return await eng.talk_external_service(msg, project_id=pid)
+
+    @app.get("/api/connections/enriched")
+    async def connections_enriched_route() -> dict[str, Any]:
+        return await eng.connections_action(None, "list", {})
+
+    @app.post("/api/connections/{conn_id}/call")
+    async def connections_call_route(conn_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        return await eng.connections_action(
+            body.get("project_id"),
+            "call",
+            {
+                "connection": conn_id,
+                "operation": str(body.get("operation", "")),
+                "params": dict(body.get("params") or {}),
+                "allow_writes": bool(body.get("allow_writes", False)),
+            },
+            actor="human",
+        )
+
+    @app.delete("/api/connections/{conn_id}/remove")
+    async def connections_remove_route(conn_id: str) -> dict[str, Any]:
+        return await eng.connections_action(None, "remove", {"connection": conn_id}, actor="human")
+
+    @app.get("/api/projects/{project_id}/gates/{gate}/report")
+    def gate_report_route(project_id: str, gate: str) -> dict[str, Any]:
+        return eng.get_gate_report(project_id, gate)
+
+    @app.post("/api/projects/{project_id}/departments/{department}/run")
+    async def department_run_route(project_id: str, department: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        return await eng.talk_department(
+            project_id,
+            department,
+            str(body.get("message", "")),
+            command_type=body.get("command_type"),
+            max_turns=int(body["max_turns"]) if body.get("max_turns") is not None else None,
+            tier=body.get("tier") or None,
+            actor="human",
+        )
+
+    @app.get("/api/projects/{project_id}/workflow")
+    async def workflow_get_route(project_id: str, limit: int = 80) -> dict[str, Any]:
+        wf_data = eng.workflow_action(project_id, "get", {"limit": limit}, actor="human")
+        status = eng.status_snapshot(project_id)
+        pending = eng.list_pending_records(project_id)
+        conns = await eng.connections_action(project_id, "list", {})
+        from . import mcp_bridges
+
+        return {
+            **wf_data,
+            "status": status,
+            "pending": pending,
+            "bridges": mcp_bridges.listing(app_ledger),
+            "connections": conns["connections"],
+            "trusts": conns["trusts"],
+        }
+
+    @app.post("/api/projects/{project_id}/workflow/policy")
+    def workflow_policy_route(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        return eng.workflow_action(project_id, "set_policy", body, actor="human")
+
+    @app.post("/api/projects/{project_id}/workflow/directives")
+    def workflow_save_directive_route(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        who = str(body.get("actor", "human"))
+        return eng.workflow_action(project_id, "save_directive", body, actor=who)
+
+    @app.delete("/api/projects/{project_id}/workflow/directives/{directive_id}")
+    def workflow_delete_directive_route(project_id: str, directive_id: str) -> dict[str, Any]:
+        return eng.workflow_action(project_id, "remove_directive", {"id": directive_id}, actor="human")
+
+    @app.get("/api/projects/{project_id}/events/stream")
+    async def project_events_stream(project_id: str, once: bool = False):
+        from fastapi.responses import StreamingResponse
+        from . import workflow as wf
+
+        led = ledger(project_id)
+
+        async def gen():
+            last_sig = ""
+            ticks = 0
+            while True:
+                p_evs = led.events()
+                a_evs = app_ledger.events()
+                sig = f"{len(p_evs)}:{len(a_evs)}"
+                if sig != last_sig:
+                    last_sig = sig
+                    payload = {
+                        "eventCount": len(p_evs),
+                        "appEventCount": len(a_evs),
+                        "status": eng.status_snapshot(project_id),
+                        "policy": wf.project_policy(led, app_ledger),
+                        "activity": wf.recent_activity(led, app_ledger, limit=40),
+                    }
+                    yield f"event: update\ndata: {json.dumps(payload, default=str)}\n\n"
+                else:
+                    yield ": keepalive\n\n"
+                if once or ticks >= 600:
+                    break
+                ticks += 1
+                await asyncio.sleep(1.5)
+
+        return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    # ---- Mission Control GUI (zero-build static SPA) ----
+
+    ui_dir = Path(__file__).parent / "ui"
+
+    @app.get("/")
+    def gui_index():
+        from fastapi.responses import HTMLResponse
+
+        index_file = ui_dir / "index.html"
+        if not index_file.is_file():
+            return HTMLResponse("<h1>BuildAnything API</h1><p>Open <a href='/docs'>/docs</a>.</p>")
+        return HTMLResponse(index_file.read_text(encoding="utf-8"))
+
+    @app.get("/ui/{asset_name}")
+    def gui_asset(asset_name: str):
+        from fastapi.responses import FileResponse
+
+        clean = Path(asset_name).name
+        target = ui_dir / clean
+        if not target.is_file() or target.parent != ui_dir:
+            raise HTTPException(404, "UI asset not found.")
+        return FileResponse(target)
 
     @app.get("/api/connectors")
     def connectors() -> dict[str, Any]:
@@ -1298,9 +1545,9 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
     # These are mistakes or conditions a person can fix, not faults in the app.
-    from . import capture, changes, circuits, flashing, interfaces, links, overview, software, traceability
+    from . import capture, changes, circuits, flashing, interfaces, links, mcp_bridges, overview, software, traceability, workflow
 
-    for problem in (engine.EngineError, interfaces.InterfaceError, links.LinkError, flashing.FlashError, capture.CaptureError, workspace.SyncError, software.SoftwareError, overview.OverviewError, circuits.CircuitError, changes.ChangeError, traceability.TraceError, designneeds.NeedsError):
+    for problem in (engine.EngineError, interfaces.InterfaceError, links.LinkError, flashing.FlashError, capture.CaptureError, workspace.SyncError, software.SoftwareError, overview.OverviewError, circuits.CircuitError, changes.ChangeError, traceability.TraceError, designneeds.NeedsError, workflow.WorkflowError, mcp_bridges.BridgeError):
         app.add_exception_handler(problem, request_problem)
 
     @app.exception_handler(LedgerError)

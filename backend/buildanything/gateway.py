@@ -27,6 +27,14 @@ class SpendLimitReached(Exception):
 class TurnLimitReached(SpendLimitReached):
     """An agent used all the turns one job allows. Its work so far is kept; the job ends unfinished, not broken."""
 
+    def __init__(self, message: str = "This run stopped after too many steps.", *, trace: list[dict[str, Any]] | None = None):
+        super().__init__(message)
+        self.trace: list[dict[str, Any]] = list(trace or [])
+
+
+class LoopDetected(TurnLimitReached):
+    """An agent repeated the exact same failing tool call too many times."""
+
 
 class MissingProviderKey(Exception):
     pass
@@ -116,12 +124,18 @@ def _unrecorded(ledger: Ledger, leaving_out: Any = None) -> float:
 
 
 class _Budget(RunHooks):
-    """Checks the money after every model call, so a long run can't overshoot by much."""
+    """Checks the money after every model call, tracks a compact tool trace, and guards against repeated failing loops."""
 
-    def __init__(self, price: Price, ledger: Ledger, spec: Any = None, live: Any = None):
+    def __init__(self, price: Price, ledger: Ledger, spec: Any = None, live: Any = None, request_limit: int = 8):
         self.price, self.ledger, self.spec, self.live = price, ledger, spec, live
+        self.request_limit = request_limit
         self.usage: Any = None
         self.searches = 0
+        self.turns = 0
+        self.trace: list[dict[str, Any]] = []
+        self._fail_counts: dict[str, int] = {}
+        self._last_fail_sig = ""
+        self._consecutive_fails = 0
 
     async def on_llm_start(self, context, agent, system_prompt, input_items) -> None:
         if self.live:
@@ -134,7 +148,58 @@ class _Budget(RunHooks):
     def cost(self) -> float:
         return (cost_usd(self.price, self.usage) if self.usage is not None else 0) + self.searches * WEB_SEARCH_USD
 
+    def record_tool_outcome(self, name: str, args: dict[str, Any], raw: Any) -> str:
+        """Record tool result into trace, detect failing loops, and return optional harness guidance."""
+        is_error = (
+            (isinstance(raw, dict) and (bool(raw.get("error")) or raw.get("ok") is False))
+            or (isinstance(raw, str) and raw.startswith(("Error", "Couldn't", "Not ", "No single ", "There's no ")))
+        )
+        args_preview = ", ".join(
+            f"{k}={str(v)[:60]}" for k, v in args.items() if k not in ("content", "html", "script", "code", "old_text", "new_text")
+        )[:180]
+        if isinstance(raw, dict):
+            preview = str(raw.get("error") or raw.get("status") or raw.get("saved") or raw.get("written") or raw.get("output") or "")[:200]
+        elif isinstance(raw, str):
+            preview = raw[:200]
+        else:
+            preview = type(raw).__name__
+        self.trace.append({"tool": name, "args": args_preview, "ok": not is_error, "preview": preview})
+        if len(self.trace) > 25:
+            self.trace = self.trace[-25:]
+
+        hints: list[str] = []
+        sig = f"{name}:{json.dumps(args, sort_keys=True, default=str)[:400]}"
+        if is_error:
+            self._fail_counts[sig] = self._fail_counts.get(sig, 0) + 1
+            if sig == self._last_fail_sig:
+                self._consecutive_fails += 1
+            else:
+                self._last_fail_sig = sig
+                self._consecutive_fails = 1
+            if self._consecutive_fails >= 4 or self._fail_counts[sig] >= 4:
+                raise LoopDetected(
+                    f"Stopped after repeating the same failing tool call ({name}) {self._fail_counts[sig]} times.",
+                    trace=self.trace,
+                )
+            if self._consecutive_fails >= 2 or self._fail_counts[sig] >= 3:
+                hints.append(
+                    "[Harness: You already ran this exact tool call and it failed. "
+                    "Change your approach, inspect the file or state first, or report PARTIAL/BLOCKED.]"
+                )
+        else:
+            self._consecutive_fails = 0
+            self._last_fail_sig = ""
+
+        if self.request_limit >= 4 and self.turns >= self.request_limit - 2:
+            left = max(1, self.request_limit - self.turns)
+            hints.append(
+                f"[Harness: {left} turn(s) remaining in this job. Stop starting new tool calls and return "
+                "your structured Report now, marking any unfinished work as PARTIAL.]"
+            )
+        return "\n".join(hints)
+
     async def on_llm_end(self, context, agent, response) -> None:
+        self.turns += 1
         self.usage = context.usage
         if self.live:
             _trail(self.live, self.spec, response)
@@ -180,22 +245,38 @@ def _tool_result(result: Any) -> Any:
     return result
 
 
-def _sdk_tool(tool: Any) -> Any:
+def _attach_hint(formatted: Any, hint: str) -> Any:
+    if not hint:
+        return formatted
+    if isinstance(formatted, str):
+        return f"{formatted}\n{hint}"
+    return formatted
+
+
+def _sdk_tool(tool: Any, budget: _Budget | None = None) -> Any:
     if isinstance(tool, WebSearchTool):
         return tool
     if isinstance(tool, ToolDef):
         async def invoke(_context: Any, arguments: str) -> Any:
-            return _tool_result(await tool.function(**(json.loads(arguments) if arguments else {})))
+            kwargs = json.loads(arguments) if arguments else {}
+            raw = await tool.function(**kwargs)
+            hint = budget.record_tool_outcome(tool.name, kwargs, raw) if budget else ""
+            return _attach_hint(_tool_result(raw), hint)
 
         return FunctionTool(name=tool.name, description=tool.description, params_json_schema=tool.schema, on_invoke_tool=invoke, strict_json_schema=False)
+    tool_name = getattr(tool, "__name__", "tool")
     if inspect.iscoroutinefunction(tool):
         @functools.wraps(tool)
         async def wrapped(*args: Any, **kwargs: Any) -> Any:
-            return _tool_result(await tool(*args, **kwargs))
+            raw = await tool(*args, **kwargs)
+            hint = budget.record_tool_outcome(tool_name, kwargs, raw) if budget else ""
+            return _attach_hint(_tool_result(raw), hint)
     else:
         @functools.wraps(tool)
         def wrapped(*args: Any, **kwargs: Any) -> Any:
-            return _tool_result(tool(*args, **kwargs))
+            raw = tool(*args, **kwargs)
+            hint = budget.record_tool_outcome(tool_name, kwargs, raw) if budget else ""
+            return _attach_hint(_tool_result(raw), hint)
     return function_tool(wrapped)
 
 
@@ -215,6 +296,13 @@ class Gateway:
         self.prices = prices or PRICES
 
     async def run(self, *, agent: str, values: dict[str, Any], output_type: type[T] = str, tools: Sequence[Any] = (), request_limit: int = 8, attachments: Sequence[PdfPage] = (), first_tool: str | None = None, tier: str | None = None) -> T:  # type: ignore[assignment]
+        output, _history = await self.run_with_history(
+            agent=agent, values=values, output_type=output_type, tools=tools,
+            request_limit=request_limit, attachments=attachments, first_tool=first_tool, tier=tier,
+        )
+        return output
+
+    async def run_with_history(self, *, agent: str, values: dict[str, Any] | None = None, input_items: list[Any] | None = None, output_type: type[T] = str, tools: Sequence[Any] = (), request_limit: int = 8, attachments: Sequence[PdfPage] = (), first_tool: str | None = None, tier: str | None = None) -> tuple[T, list[Any]]:  # type: ignore[assignment]
         spec = SPECS[agent]
         tier = tier or spec.tier  # a routine step can run a usually-Standard agent on the cheaper tier
         state = self.ledger.state()
@@ -234,12 +322,18 @@ class Gateway:
             settings["reasoning"] = Reasoning(effort=options["effort"], summary="auto")
         if first_tool:
             settings["tool_choice"] = first_tool  # The SDK returns to free choice after this call.
-        sdk_agent = Agent(name=spec.title, instructions=system_prompt(spec), model=model, tools=[_sdk_tool(t) for t in tools], output_type=_output_schema(output_type), model_settings=ModelSettings(**settings))
 
-        text = render_input(spec, values)
-        message: Any = text
-        if attachments:
-            message = [{"role": "user", "content": [{"type": "input_text", "text": text}, *[{"type": "input_image", "image_url": a.data_url, "detail": "high"} if isinstance(a, Photo) else {"type": "input_file", "file_data": a.data_url(), "filename": a.filename} for a in attachments]]}]
+        live = jobs.agent_began(self.ledger, agent, spec.area, spec.title)
+        budget = _Budget(price, self.ledger, spec, live, request_limit=request_limit)
+        sdk_agent = Agent(name=spec.title, instructions=system_prompt(spec), model=model, tools=[_sdk_tool(t, budget=budget) for t in tools], output_type=_output_schema(output_type), model_settings=ModelSettings(**settings))
+
+        if input_items is not None:
+            message: Any = input_items
+        else:
+            text = render_input(spec, values or {})
+            message = text
+            if attachments:
+                message = [{"role": "user", "content": [{"type": "input_text", "text": text}, *[{"type": "input_image", "image_url": a.data_url, "detail": "high"} if isinstance(a, Photo) else {"type": "input_file", "file_data": a.data_url(), "filename": a.filename} for a in attachments]]}]
 
         extra = {"model_provider": options["provider"]} if options.get("provider") else {}
         config = RunConfig(
@@ -250,15 +344,14 @@ class Gateway:
             trace_include_sensitive_data=True,
             tracing_disabled=not options.get("trace"),
         )
-        live = jobs.agent_began(self.ledger, agent, spec.area, spec.title)
-        budget = _Budget(price, self.ledger, spec, live)
         running = _IN_FLIGHT.setdefault(str(self.ledger.root), [])
         running.append(budget)
         try:
             result = await Runner.run(sdk_agent, message, max_turns=request_limit, hooks=budget, run_config=config)
-            return result.final_output
+            history = result.to_input_list() if hasattr(result, "to_input_list") else []
+            return result.final_output, history
         except MaxTurnsExceeded as exc:
-            raise TurnLimitReached("This run stopped after too many steps.") from exc
+            raise TurnLimitReached("This run stopped after too many steps.", trace=budget.trace) from exc
         finally:
             running.remove(budget)
             jobs.agent_ended(self.ledger, live)

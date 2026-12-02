@@ -319,9 +319,11 @@ def check_pins(board: Board) -> list[dict]:
     out, used = [], {}
     for net in board.nets:
         for member in net["fields"]["members"]:
-            key = (member["component"], member["pin"])
+            refdes = (member.get("refdes") or "").strip().upper()
+            key = (member["component"], refdes, member["pin"])
             if key in used and used[key] != net["fields"]["name"]:
-                out.append(_result("Pin conflict", "fail", f"{board.name(key[0])} {key[1]} is on both {used[key]} and {net['fields']['name']}.", [key[0]]))
+                label = f"{board.name(key[0])} ({refdes})" if refdes else board.name(key[0])
+                out.append(_result("Pin conflict", "fail", f"{label} {key[2]} is on both {used[key]} and {net['fields']['name']}.", [key[0]]))
             used[key] = net["fields"]["name"]
     return out
 

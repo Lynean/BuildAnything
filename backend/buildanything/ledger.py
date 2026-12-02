@@ -12,9 +12,12 @@ import pickle
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import os
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 class LedgerError(Exception):
@@ -65,7 +68,7 @@ class Actor:
 HUMAN_ONLY = {
     "gate.approved", "record.confirmed", "record.rejected", "limit.changed", "test.result_accepted", "test.result_dismissed",
     "connector.saved", "connector.removed", "connector.approved", "autonomy.changed",
-    "debug.measurement", "check.closed", "budget.set", "release.created", "gate.imported", "finding.decided", "command.person", "compat.accepted", "requirement.clarified", "component.owned", "component.variant", "component.no_datasheet", "component.doc_missing", "assumption.checked", "bench.accepted", "bench.screen", "need.waived", "part.model_waived", "needs.none", "deviation.closed", "order.arrived", "test.result", "test.dependencies", "change.approved", "change.rejected", "change.reopened", "request.person_answered", "task.done", "software.tests", "software.autotest", "sim.code_allowed", "cad.trials_allowed", "scope.set", "flash.approved", "flash.restored", "concept.approved", "project.updated", "hq.retry", "research.waived", "packet.acked", "packet.removed", "link.answer", "link.routed", "link.closed", "software.step", "cad.kept", "cad.rolled_back", "cad.contact_allowed", "cad.synced", "cad.drawing", "shape.set", "shape.request_declined", "gate.criterion_met", "criterion.proposal_rejected", "platform.converter_decided", "service.install_approved", "service.install_rejected", "service.ask_closed", "hq.paused", "project.disconnected", "hq.send_now", "hq.office", "service.tool_decided", "skill.decided", "handoff.reported", "skills.auto_set", "tab.decided", "tabs.scripts_allowed", "tab.shown", "conn.decided", "conn.key_set", "conn.write_decided", "conn.write_trust", "conn.removed",
+    "debug.measurement", "check.closed", "budget.set", "release.created", "gate.imported", "finding.decided", "command.person", "compat.accepted", "requirement.clarified", "component.owned", "component.variant", "component.no_datasheet", "component.doc_missing", "assumption.checked", "bench.accepted", "bench.screen", "need.waived", "part.model_waived", "needs.none", "deviation.closed", "order.arrived", "test.result", "test.dependencies", "change.approved", "change.rejected", "change.reopened", "request.person_answered", "task.done", "software.tests", "software.autotest", "sim.code_allowed", "cad.trials_allowed", "scope.set", "flash.approved", "flash.restored", "concept.approved", "project.updated", "hq.retry", "research.waived", "packet.acked", "packet.removed", "link.answer", "link.routed", "link.closed", "software.step", "cad.kept", "cad.rolled_back", "cad.contact_allowed", "cad.synced", "cad.drawing", "shape.set", "shape.request_declined", "gate.criterion_met", "criterion.proposal_rejected", "platform.converter_decided", "service.install_approved", "service.install_rejected", "service.ask_closed", "hq.paused", "project.disconnected", "hq.send_now", "hq.office", "service.tool_decided", "skill.decided", "handoff.reported", "skills.auto_set", "tab.decided", "tabs.scripts_allowed", "tab.shown", "conn.decided", "conn.key_set", "conn.write_decided", "conn.write_trust", "conn.removed", "mcp_bridge.decided", "bridges.auto_set", "workflow.policy_set",
 }
 
 # A model may suggest these checks but can never report their results.
@@ -97,6 +100,57 @@ _locks_guard = threading.Lock()
 def _lock_for(path: Path) -> threading.Lock:
     with _locks_guard:
         return _locks.setdefault(str(path.resolve()), threading.Lock())
+
+
+@contextmanager
+def _file_lock(lock_path: Path, timeout_s: float = 15.0) -> Iterator[None]:
+    """Cross-process exclusive advisory lock on a sibling lock file (Windows msvcrt + POSIX fcntl)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+    deadline = time.monotonic() + timeout_s
+    acquired = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise LedgerError(f"Timed out waiting for cross-process ledger lock on {lock_path.name}.")
+                    time.sleep(0.01)
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise LedgerError(f"Timed out waiting for cross-process ledger lock on {lock_path.name}.")
+                    time.sleep(0.01)
+        yield
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 # Screens ask for the project's history many times per request. The file is the truth: these only skip
@@ -151,6 +205,20 @@ class Ledger:
             delegated = auto_enabled(self) and bool(skill) and verified(skill) and skill["hash"] == data.get("hash")
         if actor.kind == "delegated" and kind == "conn.write_decided" and data.get("approved"):
             delegated = self._write_trusted(data.get("request"))  # the person chose to let this department run this operation without asking
+        if actor.kind == "delegated" and kind == "mcp_bridge.decided" and data.get("approved") and data.get("verified"):
+            from .mcp_bridges import auto_enabled as bridges_auto, get_bridge, verified as bridge_verified
+
+            bridge = get_bridge(self, str(data.get("id", "")))
+            delegated = bridges_auto(self) and bool(bridge) and bridge_verified(self, bridge) and bridge.get("hash") == data.get("hash")
+        if actor.kind == "delegated" and kind == "conn.decided" and data.get("approved"):
+            from .mcp_bridges import auto_enabled as bridges_auto, get_bridge, verified as bridge_verified
+
+            if bridges_auto(self):
+                if data.get("verified_mcp"):
+                    delegated = True
+                else:
+                    bridge = get_bridge(self, str(data.get("id", "")))
+                    delegated = bool(bridge) and bridge.get("status") == "approved" and bridge_verified(self, bridge)
         if kind in HUMAN_ONLY and actor.kind != "human" and not delegated:
             raise PermissionDenied(f"Only a person can write {kind}.")
         if kind in NO_AGENT and actor.kind == "agent":
@@ -174,7 +242,8 @@ class Ledger:
 
     def append(self, actor: Actor, kind: str, **data: Any) -> dict[str, Any]:
         self._authorize(actor, kind, data)
-        with self._lock:
+        lock_file = self.path.with_name(".events.lock")
+        with self._lock, _file_lock(lock_file):
             event = {
                 "id": uuid.uuid4().hex,
                 "at": self._next_timestamp(),
@@ -185,9 +254,16 @@ class Ledger:
             event["sha"] = _content_hash(event)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             before = _stamps.get(self.path)
+            pre_stamp = self._stamp()
             with self.path.open("a", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(event, ensure_ascii=False) + "\n")
-            self._remember_append(before, event)
+                f.flush()
+            if before is not None and before[0] == pre_stamp:
+                self._remember_append(before, event)
+            else:
+                _stamps.pop(self.path, None)
+                _parsed.pop(self.path, None)
+                _states.pop(self.path, None)
         return event
 
     def _remember_append(self, before: tuple[tuple[int, int] | None, bytes] | None, event: dict[str, Any]) -> None:

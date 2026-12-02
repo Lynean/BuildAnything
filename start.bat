@@ -14,14 +14,20 @@ if not exist "backend\.venv\Scripts\python.exe" (
 )
 
 if "%~1"=="--mcp" (
-  echo Starting BuildAnything MCP server (streamable-http) on http://127.0.0.1:8788 ...
+  echo Starting BuildAnything MCP server on http://127.0.0.1:8788 ...
   pushd backend
   .venv\Scripts\python.exe -m buildanything.cli mcp --http --host 127.0.0.1 --port 8788
+  set ERR=%ERRORLEVEL%
   popd
-  exit /b %ERRORLEVEL%
+  if not "%ERR%"=="0" pause
+  exit /b %ERR%
 )
 
-echo Starting BuildAnything headless API on http://127.0.0.1:8787 (OpenAPI docs at http://127.0.0.1:8787/docs) ...
+echo Starting BuildAnything Mission Control GUI and API on http://127.0.0.1:8787
+echo OpenAPI docs: http://127.0.0.1:8787/docs
 pushd backend
 .venv\Scripts\python.exe -m buildanything.cli serve --host 127.0.0.1 --port 8787
+set ERR=%ERRORLEVEL%
 popd
+if not "%ERR%"=="0" pause
+exit /b %ERR%

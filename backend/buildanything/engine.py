@@ -32,6 +32,7 @@ from . import (
     geometry,
     headquarters as hq,
     interfaces as itf,
+    mcp_bridges,
     mechanical,
     overview,
     procurement,
@@ -240,6 +241,27 @@ class BuildAnythingEngine:
         components = [c for c in state.of_type("component") if c["status"] != "rejected"]
         nets = [n for n in state.of_type("net") if n["status"] in ("proposed", "confirmed")]
         devices = firmware.devices(led.root)
+        spend_events = [e["data"] for e in events if e["kind"] == "spend.recorded"]
+        total_in = sum(int(d.get("input", 0) or 0) for d in spend_events)
+        total_cached = sum(int(d.get("cached", 0) or 0) for d in spend_events)
+        last_spend = spend_events[-1] if spend_events else None
+        telemetry = {
+            "spendByArea": {k: round(v, 4) for k, v in sorted(state.spend_by_area.items())},
+            "totalRequests": sum(int(d.get("requests", 0) or 0) for d in spend_events),
+            "cacheHitRate": round(total_cached / total_in, 3) if total_in > 0 else 0.0,
+            "lastRun": (
+                {
+                    "agent": last_spend.get("agent"),
+                    "area": last_spend.get("area"),
+                    "tier": last_spend.get("tier"),
+                    "model": last_spend.get("model"),
+                    "usd": round(float(last_spend.get("usd", 0.0)), 6),
+                    "requests": int(last_spend.get("requests", 0) or 0),
+                }
+                if last_spend
+                else None
+            ),
+        }
         return {
             "id": project_id,
             "name": state.meta.get("name"),
@@ -273,6 +295,7 @@ class BuildAnythingEngine:
             "pendingCounts": self._pending_counts(led, state, events),
             "spentUsd": round(state.spent_usd, 4),
             "limitUsd": state.limit_usd,
+            "telemetry": telemetry,
             "deliverables": {
                 "parts": len(parts),
                 "components": len(components),
@@ -283,6 +306,52 @@ class BuildAnythingEngine:
             },
             "eventCount": len(events),
         }
+
+    def list_pending_records(
+        self,
+        project_id: str,
+        record_types: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """List proposed records with IDs, summaries, verified flags, and fields so callers can selectively confirm or reject."""
+        led = self.ledger(project_id)
+        state = led.state()
+        wanted = tuple(record_types) if record_types else CONFIRMABLE_TYPES
+        unknown = [t for t in wanted if t not in CONFIRMABLE_TYPES]
+        if unknown:
+            raise EngineError(f"Unknown record types: {', '.join(unknown)}. Valid: {', '.join(CONFIRMABLE_TYPES)}")
+        verdicts = devicefacts.review(led, state) if "device_fact" in wanted else {}
+        bulk_ids = {c["id"] for c in designneeds.bulk_confirmable(state)} if "component" in wanted else set()
+        items: list[dict[str, Any]] = []
+        for rtype in wanted:
+            for rec in state.of_type(rtype, "proposed"):
+                f = rec["fields"]
+                verified: bool | None = True
+                if rtype == "parameter":
+                    verified = bool(f.get("value_on_page"))
+                    summary = f"{f.get('kind', '')} {f.get('label', '')}: min={f.get('min')} typ={f.get('typ')} max={f.get('max')} {f.get('unit', '')}".strip()
+                elif rtype == "component":
+                    verified = rec["id"] in bulk_ids
+                    summary = f"{f.get('part_number', '')} — {f.get('role', '')}".strip(" —")
+                elif rtype == "part_proposal":
+                    summary = f"{f.get('number', '')} {f.get('name', '')} ({f.get('material', '')}, {f.get('process', '')})".strip()
+                elif rtype == "device_fact":
+                    verdict = (verdicts.get(rec["id"]) or {}).get("verdict", "")
+                    verified = verdict != "needs_you"
+                    summary = f"{f.get('key', '')}={f.get('value', '')} ({verdict or 'pending'})"
+                elif rtype == "net":
+                    summary = f"{f.get('name', '')} ({f.get('kind', '')}, {f.get('nominal_v')}V, {len(f.get('members') or [])} pins)"
+                elif rtype == "requirement":
+                    summary = f"{f.get('key', '')}: {str(f.get('text', ''))[:120]}"
+                elif rtype == "task":
+                    summary = f"{f.get('key', '')} [{f.get('department', '')}]: {f.get('title', '')}"
+                elif rtype == "claim":
+                    summary = str(f.get("statement", ""))[:160]
+                elif rtype == "test":
+                    summary = f"{f.get('key', '')}: {f.get('title', '')}"
+                else:
+                    summary = str(f)[:160]
+                items.append({"id": rec["id"], "type": rtype, "summary": summary, "verified": verified, "fields": f})
+        return {"projectId": project_id, "count": len(items), "records": items}
 
     def get_gate_report(self, project_id: str, gate: str | None = None) -> dict[str, Any]:
         led = self.ledger(project_id)
@@ -480,6 +549,36 @@ class BuildAnythingEngine:
             rejected.append({"id": rid, "type": rec["type"]})
         return {"rejected": rejected, "skipped": skipped, "rejectedCount": len(rejected)}
 
+    def retire_records(
+        self,
+        project_id: str,
+        ids: list[str],
+        reason: str,
+        change_id: str = "",
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        """Supersede obsolete confirmed/proposed records (such as parts or components dropped by an approved change)."""
+        led = self.ledger(project_id)
+        who = _actor(actor)
+        clean_reason = reason.strip()
+        if len(clean_reason) < 6:
+            raise EngineError("Provide a reason (at least 6 characters) for retiring records.")
+        state = led.state()
+        retired: list[str] = []
+        skipped: list[dict[str, str]] = []
+        for rid in ids:
+            rec = state.records.get(rid)
+            if not rec:
+                skipped.append({"id": rid, "reason": "not found"})
+                continue
+            if rec["status"] in ("superseded", "rejected"):
+                skipped.append({"id": rid, "reason": f"already {rec['status']}"})
+                continue
+            extra = {"change_id": change_id.strip()} if change_id.strip() else {}
+            led.append(who, "record.superseded", id=rid, reason=clean_reason[:400], **extra)
+            retired.append(rid)
+        return {"retired": retired, "skipped": skipped, "retiredCount": len(retired), "status": self.status_snapshot(project_id)}
+
     def decide_findings(self, project_id: str, decisions: list[dict[str, Any]], actor: str | None = None) -> dict[str, Any]:
         led = self.ledger(project_id)
         who = _actor(actor)
@@ -573,12 +672,16 @@ class BuildAnythingEngine:
         department: str,
         message: str,
         command_type: str | None = None,
+        max_turns: int | None = None,
+        tier: str | None = None,
         actor: str | None = None,
     ) -> dict[str, Any]:
         if department not in hq.DEPARTMENTS:
             raise EngineError(f"Unknown department {department!r}. Choose from: {', '.join(hq.DEPARTMENTS)}")
         if not message.strip():
             raise EngineError("message is required.")
+        if tier is not None and tier not in ("Fast", "Standard", "Deep"):
+            raise EngineError("tier must be one of: Fast, Standard, Deep.")
         led = self.ledger(project_id)
         if command_type:
             ctype = command_type.strip().upper()
@@ -586,7 +689,10 @@ class BuildAnythingEngine:
                 raise EngineError("command_type must be RECHECK or TASK.")
             led.append(_actor(actor), "command.person", department=department, type=ctype, reason=message.strip()[:2000])
             return {"queued": True, "department": department, "type": ctype, "status": self.status_snapshot(project_id)}
-        await self._guarded(project_id, hq.talk_to_department(led, self.gateway(led), department, message.strip(), self.services))
+        await self._guarded(
+            project_id,
+            hq.talk_to_department(led, self.gateway(led), department, message.strip(), self.services, max_turns=max_turns, tier=tier),
+        )
         thread = hq.thread(led.events(), department)
         latest_reply = next((m for m in reversed(thread) if m.get("role") == "agent"), None)
         return {
@@ -694,6 +800,7 @@ class BuildAnythingEngine:
                     "component": cid,
                     "pin": str(m.get("pin", "")).strip(),
                     "role": str(m.get("role", "")).strip(),
+                    **({"refdes": str(m["refdes"]).strip()} if m.get("refdes") else {}),
                     **({"current_ma": m["current_ma"]} if m.get("current_ma") is not None else {}),
                     **({"address": m["address"]} if m.get("address") is not None else {}),
                     **({"is_controller": bool(m["is_controller"])} if "is_controller" in m else {}),
@@ -741,10 +848,10 @@ class BuildAnythingEngine:
             raise EngineError(f"No active nets matched: {', '.join(source_names)}")
         merged_kind = kind or matches[0]["fields"]["kind"]
         merged_v = nominal_v if nominal_v is not None else matches[0]["fields"].get("nominal_v")
-        dedup: dict[tuple[str, str, str], dict[str, Any]] = {}
+        dedup: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         for net in matches:
             for member in net["fields"]["members"]:
-                key = (member["component"], str(member["pin"]).strip().lower(), member["role"])
+                key = (member["component"], (member.get("refdes") or "").strip().upper(), str(member["pin"]).strip().lower(), member["role"])
                 dedup[key] = dict(member)
         for net in matches:
             led.append(Actor.system("electrical"), "record.superseded", id=net["id"])
@@ -869,6 +976,49 @@ class BuildAnythingEngine:
         if action == "ack_packet":
             itf.acknowledge(led, str(p.get("packet", "")), str(p.get("consumer", "")), who)
             return {"ok": True}
+        if action == "attach_datasheet_url":
+            cid = self._resolve_component_id(led.state(), str(p.get("component", "")))
+            url = str(p.get("url", "")).strip()
+            kind = str(p.get("kind", "datasheet")).strip() or "datasheet"
+            if not url:
+                raise EngineError("url is required.")
+            if kind not in documents.DOC_KINDS:
+                raise EngineError(f"Unknown kind {kind!r}. Choose from: {', '.join(documents.DOC_KINDS)}")
+            try:
+                raw_pdf = await asyncio.to_thread(datasheets.fetch_pdf, url)
+                filename = url.rsplit("/", 1)[-1][:120] or "document.pdf"
+                saved = datasheets.save_pdf(led, cid, raw_pdf, filename, kind, who, source_url=url, fetched_by=who.name)
+            except Exception as exc:
+                raise EngineError(f"Failed to attach datasheet from URL: {exc}") from exc
+            return {"ok": True, "component": cid, "saved": saved}
+        if action == "attach_datasheet_file":
+            cid = self._resolve_component_id(led.state(), str(p.get("component", "")))
+            file_path = Path(str(p.get("file_path", "")).strip())
+            kind = str(p.get("kind", "datasheet")).strip() or "datasheet"
+            if not file_path.is_file():
+                raise EngineError(f"Datasheet file not found: {file_path}")
+            if kind not in documents.DOC_KINDS:
+                raise EngineError(f"Unknown kind {kind!r}. Choose from: {', '.join(documents.DOC_KINDS)}")
+            try:
+                saved = datasheets.save_pdf(led, cid, file_path.read_bytes(), file_path.name[:120], kind, who, fetched_by=who.name)
+            except Exception as exc:
+                raise EngineError(f"Failed to attach datasheet file: {exc}") from exc
+            return {"ok": True, "component": cid, "saved": saved}
+        if action == "retire_component":
+            cid = self._resolve_component_id(led.state(), str(p.get("component", "")))
+            return self.retire_records(project_id, [cid], str(p.get("reason", "")), str(p.get("change_id", "")), actor=actor)
+        if action == "list_packets":
+            return {"packets": itf.packets(led.state()), "unwired": itf.unwired(led.root, led.state())}
+        if action == "upsert_packet":
+            definition = dict(p.get("packet") or {})
+            if not definition:
+                raise EngineError("packet definition object is required.")
+            try:
+                saved = itf.save_packet(led, definition, who, reason=str(p.get("reason", "")))
+                itf.regenerate(led.root, led.state())
+            except itf.InterfaceError as exc:
+                raise EngineError(str(exc)) from exc
+            return {"ok": True, "packet": saved}
         raise EngineError(f"Unknown electrical action: {action!r}")
 
     # ---- Software & Simulation ----
@@ -908,7 +1058,8 @@ class BuildAnythingEngine:
             device = str(p.get("device", "")).strip()
             if not device:
                 raise EngineError("device is required.")
-            res = await asyncio.to_thread(software.run_tests, led, led.root, device, True, who)
+            test_filter = str(p.get("test_filter", "")).strip()
+            res = await asyncio.to_thread(software.run_tests, led, led.root, device, True, who, 120, test_filter)
             return {"device": device, "result": res}
         if action == "run_bench":
             device = str(p.get("device", "")).strip()
@@ -919,6 +1070,18 @@ class BuildAnythingEngine:
             return {"device": device, "bench": res}
         if action == "simulation_runs":
             return {"runs": simruns.runs(led.root)}
+        if action == "list_packets":
+            return {"packets": itf.packets(led.state()), "unwired": itf.unwired(led.root, led.state())}
+        if action == "upsert_packet":
+            definition = dict(p.get("packet") or {})
+            if not definition:
+                raise EngineError("packet definition object is required.")
+            try:
+                saved = itf.save_packet(led, definition, who, reason=str(p.get("reason", "")))
+                itf.regenerate(led.root, led.state())
+            except itf.InterfaceError as exc:
+                raise EngineError(str(exc)) from exc
+            return {"ok": True, "packet": saved}
         raise EngineError(f"Unknown software action: {action!r}")
 
     # ---- Procurement ----
@@ -1111,6 +1274,20 @@ class BuildAnythingEngine:
         if action == "set_shape":
             shape.set_shape(led, p.get("team"), p.get("gates"), str(p.get("reason", "Updated shape.")), who)
             return shape.view(led)
+        if action == "add_department":
+            dept = str(p.get("department", "")).strip()
+            try:
+                shape.add_department(led, dept, str(p.get("reason", f"Added {dept}.")), who)
+            except shape.ShapeError as exc:
+                raise EngineError(str(exc)) from exc
+            return shape.view(led)
+        if action == "remove_department":
+            dept = str(p.get("department", "")).strip()
+            try:
+                shape.remove_department(led, dept, str(p.get("reason", "")), who)
+            except shape.ShapeError as exc:
+                raise EngineError(str(exc)) from exc
+            return shape.view(led)
         if action == "disconnect":
             off = bool(p.get("off", True))
             if off:
@@ -1137,19 +1314,30 @@ class BuildAnythingEngine:
         who = _actor(actor)
         p = params or {}
         if action == "list":
+            rows = []
+            for c in self.cloud_store.listing():
+                m_dict = c.get("approved") or c.get("proposed") or {}
+                m_obj = self.cloud_store.approved(c["id"])
+                rows.append({
+                    "id": c["id"],
+                    "state": c["state"],
+                    "kind": m_dict.get("kind", "api"),
+                    "name": m_dict.get("name"),
+                    "summary": m_dict.get("summary", ""),
+                    "departments": m_dict.get("departments", []),
+                    "operations": [
+                        {"name": o["name"], "writes": bool(o.get("writes")), "description": o.get("description", "")}
+                        for o in (c.get("approved") or c.get("proposed") or {}).get("operations", [])
+                    ],
+                    "fields": m_dict.get("fields") or [],
+                    "missing_keys": self.cloud_store.missing_keys(m_obj) if m_obj else [],
+                    "setup": m_dict.get("setup") or [],
+                    "last": c.get("last"),
+                })
             return {
-                "connections": [
-                    {
-                        "id": c["id"],
-                        "state": c["state"],
-                        "name": (c.get("approved") or c.get("proposed") or {}).get("name"),
-                        "departments": (c.get("approved") or c.get("proposed") or {}).get("departments", []),
-                        "operations": [o["name"] for o in (c.get("approved") or {}).get("operations", [])],
-                        "last": c.get("last"),
-                    }
-                    for c in self.cloud_store.listing()
-                ],
+                "connections": rows,
                 "trusts": self.cloud_store.trusts(),
+                "auto_connect": mcp_bridges.auto_enabled(self.app_ledger),
             }
         if action == "requests":
             only_waiting = p.get("only_waiting", True) is not False
@@ -1199,4 +1387,199 @@ class BuildAnythingEngine:
                 raise EngineError("connection, operation, department, and project_id are required.")
             self.cloud_store.set_trust(conn_id, op, project_id, dept, bool(p.get("on", True)), who)
             return {"ok": True, "trusts": self.cloud_store.trusts()}
+        if action in ("approve_connection", "reject_connection"):
+            conn_id = str(p.get("connection", "")).strip()
+            approve = action == "approve_connection"
+            if not conn_id:
+                raise EngineError("connection is required.")
+            try:
+                self.cloud_store.decide(conn_id, approve, str(p.get("reason", "")), who)
+            except cloud.CloudError as exc:
+                raise EngineError(str(exc)) from exc
+            return {"connection": conn_id, "approved": approve}
+        if action == "set_key":
+            conn_id = str(p.get("connection", "")).strip()
+            field = str(p.get("field", "")).strip()
+            value = str(p.get("value", ""))
+            if not (conn_id and field):
+                raise EngineError("connection and field are required.")
+            try:
+                self.cloud_store.set_key(conn_id, field, value, who)
+            except cloud.CloudError as exc:
+                raise EngineError(str(exc)) from exc
+            m_obj = self.cloud_store.approved(conn_id)
+            return {"ok": True, "connection": conn_id, "field": field, "missing_keys": self.cloud_store.missing_keys(m_obj) if m_obj else []}
+        if action == "remove":
+            conn_id = str(p.get("connection", "")).strip()
+            if not conn_id:
+                raise EngineError("connection is required.")
+            try:
+                self.cloud_store.remove(conn_id, who)
+            except cloud.CloudError as exc:
+                raise EngineError(str(exc)) from exc
+            return {"ok": True, "connection": conn_id, "removed": True}
         raise EngineError(f"Unknown connections action: {action!r}")
+
+    # ---- Reception / External Service & Universal MCP Bridges ----
+
+    async def talk_external_service(
+        self,
+        message: str,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not message.strip():
+            raise EngineError("message is required.")
+        proj_root = self.ledger(project_id).root if project_id else None
+        gw_ledger = self.ledger(project_id) if project_id else self.app_ledger
+        return await mcp_bridges.run_external_service(
+            self.app_ledger,
+            self.cloud_store,
+            self.gateway(gw_ledger),
+            message.strip(),
+            project_id=project_id or "",
+            project_root=proj_root,
+        )
+
+    async def bridges_action(
+        self,
+        action: str,
+        params: dict[str, Any] | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        who = _actor(actor)
+        p = params or {}
+        if action == "list":
+            return {
+                "bridges": mcp_bridges.listing(self.app_ledger),
+                "auto_connect": mcp_bridges.auto_enabled(self.app_ledger),
+            }
+        if action == "set_auto_connect":
+            on = bool(p.get("on", True))
+            mcp_bridges.set_auto_connect(self.app_ledger, on, who)
+            return {"auto_connect": mcp_bridges.auto_enabled(self.app_ledger)}
+        if action == "auto_connect":
+            bid = str(p.get("bridge_id", "")).strip()
+            if not bid:
+                raise EngineError("bridge_id is required.")
+            try:
+                return await mcp_bridges.auto_connect_bridge(
+                    self.app_ledger,
+                    self.cloud_store,
+                    bid,
+                    verify_live=bool(p.get("verify_live", True)),
+                )
+            except (mcp_bridges.BridgeError, cloud.CloudError) as exc:
+                raise EngineError(str(exc)) from exc
+        if action == "revoke":
+            bid = str(p.get("bridge_id", "")).strip()
+            if not bid:
+                raise EngineError("bridge_id is required.")
+            try:
+                return mcp_bridges.revoke_bridge(
+                    self.app_ledger,
+                    self.cloud_store,
+                    bid,
+                    str(p.get("reason", "Revoked by human override.")),
+                    who,
+                )
+            except (mcp_bridges.BridgeError, cloud.CloudError) as exc:
+                raise EngineError(str(exc)) from exc
+        if action == "inspect":
+            bid = str(p.get("bridge_id", "")).strip()
+            entry = mcp_bridges.get_bridge(self.app_ledger, bid)
+            if not entry:
+                raise EngineError(f"Bridge not found: {bid!r}")
+            return entry
+        if action == "draft":
+            try:
+                return mcp_bridges.propose_bridge(
+                    self.app_ledger,
+                    bridge_id=str(p.get("bridge_id", "")),
+                    name=str(p.get("name", "")),
+                    app_name=str(p.get("app_name", "")),
+                    summary=str(p.get("summary", "")),
+                    departments=list(p.get("departments") or []),
+                    code=str(p.get("code", "")),
+                    dependencies=list(p.get("dependencies") or []),
+                    operations=list(p.get("operations") or []),
+                    check=str(p.get("check", "")),
+                    setup=list(p.get("setup") or []),
+                    auth_fields=list(p.get("auth_fields") or []),
+                    sources=list(p.get("sources") or []),
+                    actor=who,
+                )
+            except mcp_bridges.BridgeError as exc:
+                raise EngineError(str(exc)) from exc
+        if action in ("approve", "reject"):
+            bid = str(p.get("bridge_id", "")).strip()
+            if not bid:
+                raise EngineError("bridge_id is required.")
+            try:
+                return await mcp_bridges.decide_bridge(
+                    self.app_ledger,
+                    self.cloud_store,
+                    bid,
+                    approve=(action == "approve"),
+                    reason=str(p.get("reason", "")),
+                    actor=who,
+                    verify_live=bool(p.get("verify_live", True)),
+                )
+            except (mcp_bridges.BridgeError, cloud.CloudError) as exc:
+                raise EngineError(str(exc)) from exc
+        raise EngineError(f"Unknown bridges action: {action!r}")
+
+    # ---- Workflow Authoring & Human High-Authority Policy ----
+
+    def workflow_action(
+        self,
+        project_id: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        from . import workflow as wf
+
+        led = self.ledger(project_id)
+        p = params or {}
+        # Respect explicit agent/human authority: AI callers default to actor kind="agent" for directive authority
+        if actor in ("human", "owner", "person", "gui", "cli"):
+            who = Actor.human(actor)
+        elif actor in ("ai", "agent", "mcp"):
+            who = Actor.agent(actor)
+        else:
+            who = _actor(actor)
+        try:
+            if action == "get":
+                return {
+                    "projectId": project_id,
+                    "policy": wf.project_policy(led, self.app_ledger),
+                    "directives": wf.directives(led),
+                    "activity": wf.recent_activity(led, self.app_ledger, limit=int(p.get("limit", 60))),
+                }
+            if action == "set_policy":
+                return {"policy": wf.set_project_policy(led, self.app_ledger, p, _actor(actor))}
+            if action == "list_directives":
+                return {"directives": wf.directives(led, department=p.get("department"), only_enabled=bool(p.get("only_enabled", False)))}
+            if action == "save_directive":
+                saved = wf.save_directive(
+                    led,
+                    title=str(p.get("title", "")),
+                    instruction=str(p.get("instruction", "")),
+                    target=str(p.get("target", "All")),
+                    stage=str(p.get("stage", "Any")),
+                    priority=int(p.get("priority", 50)),
+                    enabled=bool(p.get("enabled", True)),
+                    locked=bool(p.get("locked", False)),
+                    directive_id=p.get("id") or p.get("directive_id"),
+                    actor=who,
+                )
+                return {"directive": saved, "directives": wf.directives(led)}
+            if action == "remove_directive":
+                did = str(p.get("id") or p.get("directive_id") or "").strip()
+                res = wf.remove_directive(led, did, who)
+                return {**res, "directives": wf.directives(led)}
+            if action == "activity":
+                return {"activity": wf.recent_activity(led, self.app_ledger, limit=int(p.get("limit", 80)))}
+        except wf.WorkflowError as exc:
+            raise EngineError(str(exc)) from exc
+        raise EngineError(f"Unknown workflow action: {action!r}")

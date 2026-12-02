@@ -812,9 +812,13 @@ def _department_state(ledger: Ledger, department: str, services: Services) -> di
             text = next((m["text"][:1200] for m in reversed(thread(events, d)) if m["role"] == "agent" and not m["early"]), None)
             if text:
                 others[d] = text
+    from . import workflow as wf
+
     simulation = designneeds.simulation_first(ledger)
     scope = {"simulation_first": f"The person wants the software and simulation first ({simulation}). No parts, wiring, firmware or buying until they switch hardware on: don't propose or ask for any."} if simulation else {}
-    return {**_own_state(ledger, department, services), **scope, "project_files": project_files(ledger.root), "project_folder_on_this_computer": f"{ledger.root.resolve()} (programs on this computer, such as a CAD script, save results here with this full path; they don't start in it)", "other_departments_latest": others,
+    wf_text = wf.directives_for_department(ledger, department)
+    directives_block = {"workflow_directives": wf_text} if wf_text else {}
+    return {**_own_state(ledger, department, services), **scope, **directives_block, "project_files": project_files(ledger.root), "project_folder_on_this_computer": f"{ledger.root.resolve()} (programs on this computer, such as a CAD script, save results here with this full path; they don't start in it)", "other_departments_latest": others,
             "deliverables": "Every department's reports and files can be read with list_deliverables, read_deliverable and read_department_reports. Look there before asking for something."}
 
 
@@ -834,7 +838,20 @@ def _own_state(ledger: Ledger, department: str, services: Services) -> dict[str,
                 "cad_model_files": _cad_files(ledger), "recent_runs": runs, "tests": tests,
                 "can_run": software.autotest_allowed(ledger, SIM_DEVICE), "results_folder": "simulation/results/"}
     if department == "Software":
-        return {"cad_model_files": _cad_files(ledger), "devices": {d: {"kind": "computer" if firmware.is_computer(ledger.root, d) else "board", "files": [f["path"] for f in firmware.scan_workspace(ledger.root, d) if not f.get("generated")]} for d in firmware.devices(ledger.root)}, "packets": interfaces.summary_for_agents(state), "designs": [d["fields"]["title"] for d in state.of_type("design_proposal")]}
+        req_devs: dict[str, dict[str, list[str]]] = {}
+        for pkt in interfaces.packets(state):
+            prod = pkt.get("producer")
+            if prod:
+                req_devs.setdefault(prod, {"send": [], "read": []})["send"].append(pkt["name"])
+            for cons in pkt.get("consumers") or []:
+                req_devs.setdefault(cons, {"send": [], "read": []})["read"].append(pkt["name"])
+        return {
+            "cad_model_files": _cad_files(ledger),
+            "devices": {d: {"kind": "computer" if firmware.is_computer(ledger.root, d) else "board", "files": [f["path"] for f in firmware.scan_workspace(ledger.root, d) if not f.get("generated")]} for d in firmware.devices(ledger.root)},
+            "packets": interfaces.summary_for_agents(state),
+            **({"required_interface_devices": {d: {"folder": f"firmware/{d}/", **ops} for d, ops in sorted(req_devs.items())}} if req_devs else {}),
+            "designs": [d["fields"]["title"] for d in state.of_type("design_proposal")],
+        }
     return {"budget_currency": designneeds.currency(ledger), "buying_list": designneeds.to_buy(state, mechanical.current_parts(state)), "priced": list(designneeds.prices(state)), "orders": procurement.orders_view(state)["orders"][:30], "components": [{"part": c["fields"]["part_number"], "role": c["fields"].get("role")} for c in state.of_type("component") if c["status"] != "rejected"], "parts": [p["fields"] for p in _active(state, "part")]}
 
 
@@ -1054,7 +1071,58 @@ def _lead_tools(ledger: Ledger, gateway: Gateway, department: str, services: Ser
                 return {"error": f"{', '.join(twins)} are all code for the same board. Retire the duplicate with retire_device first, so the bench tests the code that will be flashed."}
             return await benchwriter.build_bench(ledger, gateway, root, name)
 
-        tools += [dispute_check, set_needed_items, read_limits, read_facts, propose_components, draft_connections, group_circuit, write_firmware, build_bench, retire_device, *_packet_tools(ledger, gateway), WebSearchTool(), *session.tools()]
+        def list_nets() -> dict[str, Any]:
+            """Read-only: inspect every active (confirmed and proposed) pin-level net in the project along with component part numbers, refdes, pin names, roles, and live compatibility check status."""
+            from . import compat
+
+            state = ledger.state()
+            by_id = {c["id"]: c["fields"] for c in state.of_type("component")}
+            nets_out = []
+            for n in state.of_type("net"):
+                if n["status"] in ("rejected", "superseded"):
+                    continue
+                f = n["fields"]
+                members = []
+                for m in f.get("members", []):
+                    cf = by_id.get(m.get("component", ""), {})
+                    members.append({
+                        "component": m.get("component", ""),
+                        "part_number": cf.get("part_number", ""),
+                        "refdes": m.get("refdes") or cf.get("refdes") or "",
+                        "pin": m.get("pin", ""),
+                        "role": m.get("role", ""),
+                    })
+                nets_out.append({
+                    "id": n["id"],
+                    "name": f.get("name", ""),
+                    "status": n["status"],
+                    "kind": f.get("kind", ""),
+                    "nominal_v": f.get("nominal_v"),
+                    "members": members,
+                })
+            checks = compat.run_checks(state)
+            return {
+                "confirmed_count": sum(1 for n in nets_out if n["status"] == "confirmed"),
+                "proposed_count": sum(1 for n in nets_out if n["status"] == "proposed"),
+                "nets": nets_out,
+                "compatibility": checks,
+                "accepted_warnings": designneeds.accepted_warnings(ledger),
+            }
+
+        def save_deliverable(name: str, content: str) -> dict[str, Any]:
+            """Save a file Mechanical, Software, Simulation and the person can read: a pin-level wiring handoff, power budget, or optical/RF constraint table. name is a short file name ending in .md, .csv, .json or .txt; it goes in electronics/deliverables/."""
+            clean = name.strip().replace("\\", "/").split("/")[-1]
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,60}\.(md|csv|json|txt)", clean):
+                return {"error": "Use a short file name ending in .md, .csv, .json or .txt, such as wiring_handoff.md."}
+            if len(content) > 200_000:
+                return {"error": "Keep it under 200,000 characters."}
+            target = root / "electronics" / "deliverables" / clean
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            ledger.append(Actor.agent("electrical"), "deliverable.saved", department="Electrical", path=f"electronics/deliverables/{clean}", chars=len(content))
+            return {"saved": f"electronics/deliverables/{clean}", "note": "Other departments read it with read_deliverable."}
+
+        tools += [dispute_check, set_needed_items, read_limits, read_facts, propose_components, draft_connections, list_nets, save_deliverable, group_circuit, write_firmware, build_bench, retire_device, *_packet_tools(ledger, gateway), WebSearchTool(), *session.tools()]
     elif department == "Mechanical":
         def propose_parts(parts: list[PartProposal]) -> dict[str, Any]:
             """Suggest parts for the person to add to the parts list, all in one call: list every part you're proposing now, each with its number, name, material, process, quantity and why it's needed. To change a part already listed, use raise_change_request."""
@@ -1121,8 +1189,8 @@ def _lead_tools(ledger: Ledger, gateway: Gateway, department: str, services: Ser
     elif department == "Software":
         writes = {"count": 0}
 
-        async def write_code(device: str, goal: str, board: str) -> dict[str, Any]:
-            """Write code for one device. device is lowercase with hyphens. Leave board empty for a computer. For a microcontroller, give its PlatformIO board ID: this writes only the APP layer, on top of the drivers and middleware Electrical wrote. Put everything in the first goal; call again only to finish what it says is not done. It can run up to 4 times per reply."""
+        async def write_code(device: str, goal: str, board: str, test_filter: str = "") -> dict[str, Any]:
+            """Write code for one device. device is lowercase with hyphens. Leave board empty for a computer. For a microcontroller, give its PlatformIO board ID: this writes only the APP layer, on top of the drivers and middleware Electrical wrote. Put everything in the first goal; call again only to finish what it says is not done. Optionally pass test_filter (a test file name or unittest -k substring) to scope auto-tests during edits. It can run up to 4 times per reply."""
             writes["count"] += 1
             if writes["count"] > MAX_CODE_WRITES:
                 return {"error": f"That's {MAX_CODE_WRITES} code writes in this reply, and each costs money. Report what's left as PARTIAL, naming exactly what isn't done."}
@@ -1133,7 +1201,21 @@ def _lead_tools(ledger: Ledger, gateway: Gateway, department: str, services: Ser
                 return {"error": "firmware/simulation/ is the Simulation department's code. Write the product's code for its own device or computer."}
             if board.strip():
                 return await firmware.generate(ledger, gateway, root, name, board.strip(), goal, scope="app")
-            return await software.generate(ledger, gateway, root, name, goal)
+            return await software.generate(ledger, gateway, root, name, goal, test_filter=test_filter)
+
+        def read_code(device: str, path: str, start_line: int = 1, end_line: int = 200) -> dict[str, Any]:
+            """Read line-numbered lines of one source file inside firmware/<device>/ before patching or debugging."""
+            name = device.strip().lower()
+            if not re.fullmatch(r"[a-z0-9-]{1,40}", name) or name == SIM_DEVICE:
+                return {"error": "Give one of your own device names (not simulation)."}
+            return software.read_code_slice(root, name, path, start_line, end_line)
+
+        def patch_code(device: str, path: str, old_text: str, new_text: str, test_filter: str = "") -> dict[str, Any]:
+            """Apply a targeted exact-match patch to an existing computer program file in firmware/<device>/ without spawning a nested writer. Checks syntax/imports (restoring on import failure) and runs scoped tests if autotest is enabled."""
+            name = device.strip().lower()
+            if not re.fullmatch(r"[a-z0-9-]{1,40}", name) or name == SIM_DEVICE:
+                return {"error": "Give one of your own computer device names (not simulation)."}
+            return software.patch_file(ledger, root, name, path, old_text, new_text, Actor.agent("software"), test_filter=test_filter)
 
         def propose_design(title: str, html: str) -> dict[str, str]:
             """Show the person a screen design as one self-contained HTML page. Use inline CSS. Scripts and network requests are blocked."""
@@ -1153,12 +1235,12 @@ def _lead_tools(ledger: Ledger, gateway: Gateway, department: str, services: Ser
             except software.SoftwareError as exc:
                 return {"error": str(exc)}
 
-        tools += [define_packet, check_messages, write_code, run_command, propose_design, software.search_open_source, WebSearchTool()]
+        tools += [define_packet, check_messages, write_code, read_code, patch_code, run_command, propose_design, software.search_open_source, WebSearchTool()]
     elif department == "Simulation":
         sim_writes = {"count": 0}
 
-        async def write_sim_code(goal: str) -> dict[str, Any]:
-            """Write or change the simulation code, in firmware/simulation/. goal says what the simulation must do: which model and code it loads (by their paths), the scenario, what it measures, and where it saves results (simulation/results/<run name>/). Put everything in the first goal; call again only to finish what it says is not done."""
+        async def write_sim_code(goal: str, test_filter: str = "") -> dict[str, Any]:
+            """Write or change the simulation code, in firmware/simulation/. goal says what the simulation must do: which model and code it loads (by their paths), the scenario, what it measures, and where it saves results (simulation/results/<run name>/). Optionally pass test_filter (a test file name or unittest -k substring) to scope auto-tests during edits. Put everything in the first goal; call again only to finish what it says is not done."""
             sim_writes["count"] += 1
             if sim_writes["count"] > MAX_CODE_WRITES:
                 return {"error": f"That's {MAX_CODE_WRITES} code writes in this reply. Report what's left as PARTIAL."}
@@ -1166,7 +1248,15 @@ def _lead_tools(ledger: Ledger, gateway: Gateway, department: str, services: Ser
                        "load model files from mechanics/ and import the product's code from the other folders in firmware/ by adding them to the import path. "
                        "Save every result under the project's simulation/results/<run name>/ (two folders up from here: ../../simulation/results/), as CSV or JSON data, PNG plots and screenshots, and GIF or MP4 recordings. Every run saves a recording of what happened (a GIF or MP4 of the scene), a summary.json of what it measured and an assumptions.json of what it assumed: the person watches runs on the Simulation screen from these files. "
                        "Every script must run to the end by itself with no window, and print a short summary of what it measured.\n\n")
-            return await software.generate(ledger, gateway, root, SIM_DEVICE, context + goal)
+            return await software.generate(ledger, gateway, root, SIM_DEVICE, context + goal, test_filter=test_filter)
+
+        def read_code(path: str, start_line: int = 1, end_line: int = 200) -> dict[str, Any]:
+            """Read line-numbered lines of a source file inside firmware/simulation/ before patching or debugging."""
+            return software.read_code_slice(root, SIM_DEVICE, path, start_line, end_line)
+
+        def patch_code(path: str, old_text: str, new_text: str, test_filter: str = "") -> dict[str, Any]:
+            """Apply a targeted exact-match patch to an existing file in firmware/simulation/ without spawning a nested writer. Checks syntax/imports (restoring on import failure) and runs scoped tests if autotest is enabled."""
+            return software.patch_file(ledger, root, SIM_DEVICE, path, old_text, new_text, Actor.agent("simulation"), test_filter=test_filter)
 
         def run_simulation(command: list[str]) -> dict[str, Any]:
             """Run a simulation command from firmware/simulation/: one of its scripts with arguments, such as ["run_handover.py", "--runs", "20"], or a simulator on this computer, such as ["ngspice", "-b", "circuit.cir"]. It returns the output and the files it made or changed. It must finish by itself, with no window. Only works once the person let the app run the simulation's code."""
@@ -1182,7 +1272,7 @@ def _lead_tools(ledger: Ledger, gateway: Gateway, department: str, services: Ser
             except traceability.TraceError as exc:
                 return {"error": str(exc)}
 
-        tools += [write_sim_code, run_simulation, propose_test_result, WebSearchTool()]
+        tools += [write_sim_code, read_code, patch_code, run_simulation, propose_test_result, WebSearchTool()]
     else:
         async def set_price(item: str, pack_price: float, pack_size: int, needed: int, currency: str, supplier: str, url: str) -> dict[str, str]:
             """Record a real price and supplier. item must be a buying-list name exactly as written in department_state. pack_price is what one listing costs, in the shop's own three-letter currency. pack_size is how much comes in that listing: 1 for a single servo, 200 for a reel of 200, 10 for a 10 m roll. needed is how much this project uses, in the same unit. Code works out how many packs to buy and converts the currency, so never do either yourself."""
@@ -1284,29 +1374,86 @@ def _follow_up_context(ledger: Ledger, department: str, services: Services) -> d
             "requests": [], "earlier_discussion": "\n\n".join(f"{m['from'] or m['role']}: {m['text']}" for m in recent)}
 
 
-def remembered(talk: list[dict[str, Any]], recent: int = 10) -> str:
+def remembered(talk: list[dict[str, Any]], recent: int = 10, max_chars: int = 16000) -> str:
     """Everything the person has said in a chat, however long ago, then the most recent exchanges in full: so an agent
-    never asks again about something the person already answered."""
+    never asks again about something the person already answered, while staying bounded in prompt size."""
     said = [m["text"].strip()[:500] for m in talk if m["role"] in ("you", "person", "user") and m["text"].strip()][-60:]
     latest = "\n\n".join(f"{m.get('from') or m['role']}: {m['text']}" for m in talk[-recent:])
     if len(said) <= 3:
-        return latest
-    return "Everything the person has told you in this chat, oldest first (never ask about these again; the newest answer wins):\n" + "\n".join(f"- {t}" for t in said) + "\n\nRecent exchanges:\n" + latest
+        return latest[-max_chars:] if len(latest) > max_chars else latest
+    latest_budget = max(400, int(max_chars * 0.6))
+    if len(latest) > latest_budget:
+        latest = latest[-latest_budget:]
+    prefix = "Everything the person has told you in this chat, oldest first (never ask about these again; the newest answer wins):\n" + "\n".join(f"- {t}" for t in said)
+    sep = "\n\nRecent exchanges:\n"
+    prefix_budget = max(200, max_chars - len(latest) - len(sep))
+    if len(prefix) > prefix_budget:
+        prefix = prefix[-prefix_budget:]
+    return prefix + sep + latest
 
 
 def _first_tool(department: str, message: str, tools: list[Any]) -> str | None:
     return "change_cad" if department == "Mechanical" and "no CAD model" in message and any(getattr(t, "__name__", "") == "change_cad" for t in tools) else None
 
 
-def _out_of_turns(department: str) -> protocol.Report:
-    """What a department reports when it used every turn of a job: unfinished, with its saved work kept, to continue next round."""
-    return protocol.Report(type="PARTIAL", done=[], not_checked=["This job ended before the agent finished; check what it saved."], provisional=[],
-                           needs=[protocol.Need(owner=department, what="Continue the unfinished work from this job, starting from what's already saved.")],
-                           can_give_now=[], risk="", severity="none", safety=False,
-                           for_person="I ran out of steps for this job before finishing. What I saved is kept, and I'll continue in the next round.", details="")
+def _out_of_turns(department: str, exc: TurnLimitReached | None = None) -> protocol.Report:
+    """What a department reports when it used every turn (or hit a repeated-error loop): preserves a compact tool trace so the next round resumes instead of starting blind."""
+    trace = list(getattr(exc, "trace", []) or []) if exc is not None else []
+    done = [
+        f"{item['tool']}({item['args']}) -> {item['preview']}" if item.get("preview") else f"{item['tool']}({item['args']})"
+        for item in trace
+        if item.get("ok")
+    ][-8:]
+    failures = [
+        f"{item['tool']}({item['args']}): {item['preview']}"
+        for item in trace
+        if not item.get("ok")
+    ][-4:]
+    trail_lines = [
+        f"- [{'OK' if item.get('ok') else 'ERR'}] {item['tool']}({item.get('args', '')}): {item.get('preview', '')}"
+        for item in trace[-12:]
+    ]
+    reason = str(exc) if exc is not None else "Turn limit reached."
+    details = f"Stopped early: {reason}"
+    if trail_lines:
+        details += "\n\nTool trail before stop:\n" + "\n".join(trail_lines)
+    need_what = "Continue the unfinished work from this job, starting from what's already saved."
+    if failures:
+        need_what = f"Resume after resolving last error ({failures[-1][:200]}), building on what's already saved."
+    for_person = (
+        f"I stopped early ({reason.rstrip('.')}). What I saved is kept"
+        + (f" ({len(done)} completed tool steps logged)" if done else "")
+        + ", and I'll continue from here in the next round."
+    )
+    return protocol.Report(
+        type="PARTIAL",
+        done=done,
+        not_checked=["This job ended before the agent finished; check the logged tool trail and saved files."],
+        provisional=[],
+        needs=[protocol.Need(owner=department, what=need_what)],
+        can_give_now=[],
+        risk="",
+        severity="none",
+        safety=False,
+        for_person=for_person,
+        details=details[:4000],
+    )
 
 
-async def run_lead(ledger: Ledger, gateway: Gateway, department: str, message: str, services: Services, nested: bool = False, attachments: Sequence[Any] = (), sent: dict[str, Any] | None = None, internal: bool = False, follow_up: bool = False) -> str:
+async def run_lead(
+    ledger: Ledger,
+    gateway: Gateway,
+    department: str,
+    message: str,
+    services: Services,
+    nested: bool = False,
+    attachments: Sequence[Any] = (),
+    sent: dict[str, Any] | None = None,
+    internal: bool = False,
+    follow_up: bool = False,
+    max_turns: int | None = None,
+    tier: str | None = None,
+) -> str:
     title = message.split("\n")[0] if message else "First proposal"
     async with jobs.slot(ledger, department, title, jobs.touches(ledger, department, message) if message else {jobs.UNKNOWN}, [message] if message else [], wait=not nested) as job:  # Read the project after any wait, so nothing is stale.
         tools = _lead_tools(ledger, gateway, department, services, nested)
@@ -1320,11 +1467,13 @@ async def run_lead(ledger: Ledger, gateway: Gateway, department: str, message: s
         tools.append(hand_off_tool(ledger, department))
         sent = sent or protocol.command("BRIEF" if not message else "QUESTION" if nested else "TASK", [message] if message else [], "You've answered or finished what was asked.")
         ledger.append(SYSTEM, "command.sent", department=department, **sent)
-        tier, turns = ROUTINE.get(sent["type"], (None, LEAD_TURNS)) if not attachments else (None, LEAD_TURNS)
+        default_tier, default_turns = ROUTINE.get(sent["type"], (None, LEAD_TURNS)) if not attachments else (None, LEAD_TURNS)
+        chosen_tier = tier if tier in ("Fast", "Standard", "Deep") else default_tier
+        chosen_turns = max(4, min(24, int(max_turns))) if max_turns is not None else default_turns
         try:
-            reply: Any = await gateway.run(agent=LEADS[department], tools=tools, request_limit=turns, tier=tier, attachments=attachments, output_type=protocol.Report, first_tool=_first_tool(department, message, tools), values={**(await asyncio.to_thread(_follow_up_context if follow_up else _shared_context, ledger, department, services)), "message": message, "command": sent})
-        except TurnLimitReached:
-            reply = _out_of_turns(department)
+            reply: Any = await gateway.run(agent=LEADS[department], tools=tools, request_limit=chosen_turns, tier=chosen_tier, attachments=attachments, output_type=protocol.Report, first_tool=_first_tool(department, message, tools), values={**(await asyncio.to_thread(_follow_up_context if follow_up else _shared_context, ledger, department, services)), "message": message, "command": sent})
+        except TurnLimitReached as exc:
+            reply = _out_of_turns(department, exc)
         report = protocol.shorten(protocol.from_reply(reply))
         job.outcome = report.type
         _say(ledger, department, "agent", report.for_person, details=report.details, internal=internal, questions=report.questions)
@@ -1346,8 +1495,8 @@ async def run_clones(ledger: Ledger, gateway: Gateway, department: str, groups: 
             tools = _lead_tools(ledger, gateway, department, services)
             try:
                 reply: Any = await gateway.run(agent=LEADS[department], tools=tools, request_limit=LEAD_TURNS, output_type=protocol.Report, first_tool=_first_tool(department, text, tools), values={**shared, "message": text, "command": sent})
-            except TurnLimitReached:
-                reply = _out_of_turns(department)
+            except TurnLimitReached as exc:
+                reply = _out_of_turns(department, exc)
             report = protocol.from_reply(reply)
             job.outcome = report.type
             return report, sent
@@ -1377,7 +1526,17 @@ def work_view(ledger: Ledger) -> dict[str, Any]:
     return {"departments": departments, "agents": current["agents"], "running": current["running"], "recent": jobs.recent(events)}
 
 
-async def talk_to_department(ledger: Ledger, gateway: Gateway, department: str, message: str, services: Services, attachments: Sequence[Any] = (), follow_up: bool = False) -> str:
+async def talk_to_department(
+    ledger: Ledger,
+    gateway: Gateway,
+    department: str,
+    message: str,
+    services: Services,
+    attachments: Sequence[Any] = (),
+    follow_up: bool = False,
+    max_turns: int | None = None,
+    tier: str | None = None,
+) -> str:
     if department not in DEPARTMENTS:
         raise HeadquartersError("Unknown department.")
     if not shape.on_team(ledger.state(), department):
@@ -1387,7 +1546,7 @@ async def talk_to_department(ledger: Ledger, gateway: Gateway, department: str, 
     _say(ledger, department, "you", message.strip())
     if department in jobs.busy(ledger):
         _say(ledger, department, "request", f"{department} is finishing another job. Your message is next, and it'll answer as soon as that's done.", "Headquarters")
-    return await run_lead(ledger, gateway, department, message.strip(), services, attachments=attachments, follow_up=follow_up)
+    return await run_lead(ledger, gateway, department, message.strip(), services, attachments=attachments, follow_up=follow_up, max_turns=max_turns, tier=tier)
 
 
 async def talk_to_concept(ledger: Ledger, gateway: Gateway, message: str, services: Services) -> None:
