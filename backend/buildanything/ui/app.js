@@ -113,7 +113,11 @@ async function loadConnectorsStandalone() {
       pending: { count: 0, records: [] },
     };
     renderAll();
+    $("#sseDot").className = "dot dot-live";
+    $("#sseLabel").textContent = "API Ready";
   } catch (err) {
+    $("#sseDot").className = "dot dot-err";
+    $("#sseLabel").textContent = "API Offline";
     toast(err.message, true);
   }
 }
