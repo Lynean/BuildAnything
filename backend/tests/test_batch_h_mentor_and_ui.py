@@ -14,13 +14,19 @@ from buildanything.ledger import Actor, Ledger
 
 
 def test_ui_has_zero_gradients_and_interactive_mentor_controls():
+    import re
+
     ui_dir = Path(__file__).resolve().parents[1] / "buildanything" / "ui"
     css = (ui_dir / "styles.css").read_text(encoding="utf-8")
     html = (ui_dir / "index.html").read_text(encoding="utf-8")
     js = (ui_dir / "app.js").read_text(encoding="utf-8")
 
-    # Strict requirement: ZERO CSS gradients anywhere in the UI
+    # Strict Night-Factory UI invariants: ZERO gradients, ZERO box-shadow glows, ZERO emojis
     assert "gradient(" not in css.lower(), "Found forbidden CSS gradient in styles.css"
+    assert "box-shadow" not in css.lower(), "Found forbidden glow/box-shadow in styles.css"
+    non_ascii_pat = re.compile(r"[^\x00-\x7f]")
+    for name, content in (("styles.css", css), ("index.html", html), ("app.js", js)):
+        assert not non_ascii_pat.search(content), f"Found emoji or non-ASCII symbol in {name}"
     assert ".mentor-drawer" in css and ".mentor-card" in css and ".concept-chip" in css
     assert 'id="mentorDrawer"' in html and 'id="mentorGeneralForm"' in html and 'id="btnMentorAuto"' in html
     assert "renderMentor" in js and "askMentorQuestion" in js and "/mentor/ask" in js

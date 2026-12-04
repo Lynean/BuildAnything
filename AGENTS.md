@@ -68,5 +68,5 @@ backend\.venv\Scripts\python.exe -m buildanything.cli connections call --project
 
 ## 4. UI & Code Style Conventions
 - **Module description blocks:** Open every new Python module with a crisp 2–6 line plain-English docstring stating what it owns, what code enforces vs. AI, and its hard non-goals/boundaries. The parallel **Mentor** extracts these blocks automatically when explaining tasks.
-- **Mission Control UI (`backend/buildanything/ui/`):** Zero-build vanilla ES module SPA (`index.html`, `app.js`, `styles.css`). **No CSS gradients** (`linear-gradient` / `radial-gradient` / `conic-gradient`) — use pure flat surfaces with crisp colored outlines.
+- **Mission Control UI (`backend/buildanything/ui/`):** Zero-build vanilla ES module SPA (`index.html`, `app.js`, `styles.css`). **Night-Factory theme:** neutral grey-black surfaces (`#0c0d0f` / `#141518` / `#1c1e22`), crisp colored highlights & outlines, **zero CSS gradients**, **zero `box-shadow` glows**, and **zero emojis** (enforced by `test_batch_h_mentor_and_ui.py`).
 - **Canvas 2D performance:** Never use `ctx.filter` (causes severe FPS drop on Windows browsers); use pre-baked offscreen radial sprites instead.

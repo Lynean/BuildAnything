@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BuildAnything — AI-First Mission Control</title>
+  <title>BuildAnything - AI-First Mission Control</title>
   <link rel="stylesheet" href="/ui/styles.css" />
 </head>
 <body>
@@ -13,15 +13,15 @@
       <div class="brand">
         <div class="logo-mark">BA</div>
         <div>
-          <div class="brand-title">BuildAnything <span class="badge badge-cyan">AI-FIRST · HUMAN HIGH-AUTHORITY</span></div>
-          <div class="brand-sub">Headless MCP + CLI + API Engineering Platform · Live Observer &amp; Workflow Studio</div>
+          <div class="brand-title">BuildAnything <span class="badge badge-cyan">AI-FIRST | HUMAN HIGH-AUTHORITY</span></div>
+          <div class="brand-sub">Headless MCP + CLI + API Engineering Platform | Live Observer &amp; Workflow Studio</div>
         </div>
       </div>
 
       <div class="topbar-controls">
         <div class="sse-pill" id="sseStatus" title="Real-time Server-Sent Events ledger stream">
           <span class="dot dot-idle" id="sseDot"></span>
-          <span id="sseLabel">Connecting…</span>
+          <span id="sseLabel">Connecting...</span>
         </div>
 
         <select id="projectSelect" class="select-input" aria-label="Select Project"></select>
@@ -29,7 +29,7 @@
 
         <div class="metric-chip" title="Current Stage Gate & Gate Enforcement Profile">
           <span class="metric-label">GATE / PROFILE</span>
-          <span class="metric-val" id="hdrGate">—</span>
+          <span class="metric-val" id="hdrGate">-</span>
         </div>
         <div class="metric-chip" title="AI Spend / Limit & Prompt Cache Hit Rate">
           <span class="metric-label">SPEND / CACHE</span>
@@ -43,8 +43,8 @@
           Auto-Connect: <strong id="hdrAutoConnect">ON</strong>
         </button>
         <button id="btnPauseTop" class="btn btn-warn" title="Human kill-switch: pause or resume AI HQ">Pause HQ</button>
-        <button id="btnAdvanceTop" class="btn btn-primary" title="Advance AI workflow by one step">Step AI ▶</button>
-        <a href="/docs" target="_blank" class="btn btn-ghost" title="Open FastAPI OpenAPI Docs">API Docs ↗</a>
+        <button id="btnAdvanceTop" class="btn btn-primary" title="Advance AI workflow by one step">Step AI</button>
+        <a href="/docs" target="_blank" class="btn btn-ghost" title="Open FastAPI OpenAPI Docs">API Docs</a>
       </div>
     </header>
 
@@ -53,26 +53,26 @@
       <aside class="sidebar">
         <nav class="nav-list">
           <button class="nav-item active" data-tab="overview">
-            <span class="nav-icon">◈</span> Overview &amp; Pipeline
+            <span class="nav-idx">01</span> Overview &amp; Pipeline
           </button>
           <button class="nav-item" data-tab="workflow">
-            <span class="nav-icon">⚙</span> Workflow Authoring
+            <span class="nav-idx">02</span> Workflow Authoring
             <span class="nav-count" id="cntDirectives">0</span>
           </button>
           <button class="nav-item" data-tab="connectors">
-            <span class="nav-icon">⚡</span> Connectors &amp; MCP Factory
+            <span class="nav-idx">03</span> Connectors &amp; MCP Factory
             <span class="nav-count" id="cntConnectors">0</span>
           </button>
           <button class="nav-item" data-tab="activity">
-            <span class="nav-icon">◉</span> Live Activity Stream
+            <span class="nav-idx">04</span> Live Activity Stream
             <span class="nav-count" id="cntEvents">0</span>
           </button>
           <button class="nav-item" data-tab="review">
-            <span class="nav-icon">✓</span> Review &amp; Overrides
+            <span class="nav-idx">05</span> Review &amp; Overrides
             <span class="nav-count" id="cntReview">0</span>
           </button>
           <button class="nav-item" data-tab="files">
-            <span class="nav-icon">◫</span> Deliverables &amp; Visuals
+            <span class="nav-idx">06</span> Deliverables &amp; Visuals
           </button>
         </nav>
 
@@ -97,7 +97,7 @@
               <p id="ovProjectAim" class="muted">Create or select a BuildAnything project to monitor its AI engineering pipeline.</p>
             </div>
             <div class="btn-row">
-              <button id="btnRunAutopilot" class="btn btn-primary">Run AI Autopilot ⚡</button>
+              <button id="btnRunAutopilot" class="btn btn-primary">Run AI Autopilot</button>
               <button id="btnApproveGate" class="btn btn-success">Approve Current Gate</button>
             </div>
           </div>
@@ -106,9 +106,9 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Stage Gate Pipeline (G0 → G6) <span class="badge badge-cyan" id="ovGateProfileBadge">STRICT</span> <span class="badge badge-purple" id="ovBuilderModeBadge">HYBRID</span></h2>
+                <h2>Stage Gate Pipeline (G0 -> G6) <span class="badge badge-cyan" id="ovGateProfileBadge">STRICT</span> <span class="badge badge-purple" id="ovBuilderModeBadge">HYBRID</span></h2>
               </div>
-              <span class="muted small" id="ovNextAction">Next action: —</span>
+              <span class="muted small" id="ovNextAction">Next action: -</span>
             </div>
             <div id="gateRail" class="gate-rail"></div>
           </div>
@@ -118,7 +118,7 @@
             <div class="card">
               <div class="card-head">
                 <h2>Engineering Departments &amp; Service Nodes</h2>
-                <span class="muted small" id="ovDeliverablesSummary">—</span>
+                <span class="muted small" id="ovDeliverablesSummary">-</span>
               </div>
               <div id="deptGrid" class="dept-grid"></div>
             </div>
@@ -173,9 +173,9 @@
                 <label class="field">
                   <span>Gate Enforcement Profile</span>
                   <select id="polGateProfile" class="input">
-                    <option value="rapid">Rapid (Zero-Gate Direct — best for Software &amp; Prototypes)</option>
+                    <option value="rapid">Rapid (Zero-Gate Direct - best for Software &amp; Prototypes)</option>
                     <option value="advisory">Advisory (Checklist visible, non-blocking)</option>
-                    <option value="strict">Strict (Full Hardware G0→G6 Safety &amp; BOM Gates)</option>
+                    <option value="strict">Strict (Full Hardware G0->G6 Safety &amp; BOM Gates)</option>
                   </select>
                 </label>
                 <label class="field">
@@ -212,19 +212,19 @@
 
                 <label class="check-row">
                   <input type="checkbox" id="polAutoBridges" checked />
-                  <span><strong>Auto-Connect Verified MCP Bridges</strong> — automatically connect connectors that pass AST security audit + independent reviewer + live stdio handshake</span>
+                  <span><strong>Auto-Connect Verified MCP Bridges</strong> - automatically connect connectors that pass AST security audit + independent reviewer + live stdio handshake</span>
                 </label>
                 <label class="check-row">
                   <input type="checkbox" id="polAutoSkills" />
-                  <span><strong>Auto-Approve Verified Skills</strong> — automatically enable verified department skill guides</span>
+                  <span><strong>Auto-Approve Verified Skills</strong> - automatically enable verified department skill guides</span>
                 </label>
                 <label class="check-row">
                   <input type="checkbox" id="polAutoConfirm" checked />
-                  <span><strong>Auto-Confirm Verified Records</strong> — let AI autopilot confirm source-verified limits &amp; routine records</span>
+                  <span><strong>Auto-Confirm Verified Records</strong> - let AI autopilot confirm source-verified limits &amp; routine records</span>
                 </label>
                 <label class="check-row">
                   <input type="checkbox" id="polPaused" />
-                  <span><strong>Pause Project HQ (Kill-Switch)</strong> — halt automatic relays until resumed</span>
+                  <span><strong>Pause Project HQ (Kill-Switch)</strong> - halt automatic relays until resumed</span>
                 </label>
 
                 <div class="btn-row">
@@ -312,7 +312,7 @@
               <label class="check-inline" title="Prevent AI from altering this directive">
                 <input type="checkbox" id="dirLocked" checked /> Lock
               </label>
-              <textarea id="dirInstruction" rows="2" class="input span-all" placeholder="Exact rule or constraint for the AI agents to follow…" required></textarea>
+              <textarea id="dirInstruction" rows="2" class="input span-all" placeholder="Exact rule or constraint for the AI agents to follow..." required></textarea>
               <button type="submit" class="btn btn-primary">Add Directive</button>
             </form>
 
@@ -339,10 +339,10 @@
               <span class="badge badge-cyan" id="bridgeAutoBadge">Auto-Connect: ON</span>
             </div>
             <form id="externalServiceForm" class="form-grid">
-              <textarea id="extPrompt" rows="2" class="input" placeholder="e.g., Create and connect an MCP bridge for Blender headless bpy (for Mechanical & Simulation) with read-only mesh inspection and STL/PNG render export…"></textarea>
+              <textarea id="extPrompt" rows="2" class="input" placeholder="e.g., Create and connect an MCP bridge for Blender headless bpy (for Mechanical & Simulation) with read-only mesh inspection and STL/PNG render export..."></textarea>
               <div class="btn-row">
-                <button type="submit" class="btn btn-primary" id="btnAskExternal">Ask External Service to Create &amp; Connect ⚡</button>
-                <span class="muted small">Runs Tier 1 (existing MCP/API) → Tier 2 (open-source MCP) → Tier 3 (custom FastMCP bridge + AST audit + security review + live stdio handshake).</span>
+                <button type="submit" class="btn btn-primary" id="btnAskExternal">Ask External Service to Create &amp; Connect</button>
+                <span class="muted small">Runs Tier 1 (existing MCP/API) -> Tier 2 (open-source MCP) -> Tier 3 (custom FastMCP bridge + AST audit + security review + live stdio handshake).</span>
               </div>
             </form>
             <pre id="extReplyBox" class="code-out hidden"></pre>
@@ -353,7 +353,7 @@
             <div class="card">
               <div class="card-head">
                 <h2>External Connectors (Live MCP &amp; API)</h2>
-                <span class="muted small" id="connSummary">—</span>
+                <span class="muted small" id="connSummary">-</span>
               </div>
               <div id="connectionsList" class="stack"></div>
             </div>
@@ -362,7 +362,7 @@
             <div class="card">
               <div class="card-head">
                 <h2>Custom Authored FastMCP Bridges</h2>
-                <span class="muted small" id="bridgeSummary">—</span>
+                <span class="muted small" id="bridgeSummary">-</span>
               </div>
               <div id="bridgesList" class="stack"></div>
             </div>
@@ -441,7 +441,7 @@
             <div class="card file-tree-card">
               <div class="card-head">
                 <h2>Project Files</h2>
-                <input id="fileFilter" class="input input-sm" placeholder="Filter…" />
+                <input id="fileFilter" class="input input-sm" placeholder="Filter..." />
               </div>
               <div id="fileList" class="file-list"></div>
             </div>
@@ -449,7 +449,7 @@
             <div class="card file-preview-card">
               <div class="card-head">
                 <h2 id="previewTitle">Select a file to inspect</h2>
-                <a id="previewRawLink" href="#" target="_blank" class="btn btn-ghost hidden">Open Raw ↗</a>
+                <a id="previewRawLink" href="#" target="_blank" class="btn btn-ghost hidden">Open Raw</a>
               </div>
               <div id="filePreview" class="file-preview muted">Choose any PNG render, GIF animation, Markdown report, or source file on the left.</div>
             </div>
@@ -463,11 +463,11 @@
           <div class="mentor-title-row">
             <div class="mentor-title">
               <span>Mentor</span>
-              <span class="badge badge-purple">PARALLEL · READ-ONLY</span>
+              <span class="badge badge-purple">PARALLEL | READ-ONLY</span>
             </div>
             <div class="btn-row">
               <button id="btnMentorAuto" class="btn btn-xs btn-toggle" title="Auto-explain every completed department task in parallel">Auto: ON</button>
-              <button id="btnMentorClose" class="btn btn-xs btn-ghost" title="Collapse Mentor panel">✕</button>
+              <button id="btnMentorClose" class="btn btn-xs btn-ghost" title="Collapse Mentor panel">X</button>
             </div>
           </div>
 
@@ -503,7 +503,7 @@
             <button class="quick-q" data-q="Walk me through the latest verification and test results">Test summary?</button>
           </div>
           <form id="mentorGeneralForm" class="mentor-ask-form">
-            <input id="mentorGeneralInput" class="input" placeholder="Ask Mentor why anything was built…" />
+            <input id="mentorGeneralInput" class="input" placeholder="Ask Mentor why anything was built..." />
             <button type="submit" class="btn btn-purple btn-sm" id="btnMentorGeneralAsk">Ask</button>
           </form>
         </div>
@@ -516,7 +516,7 @@
     <div class="modal-card">
       <div class="card-head">
         <h2>Create New BuildAnything Project</h2>
-        <button class="btn btn-ghost" id="btnCloseNewProject">✕</button>
+        <button class="btn btn-ghost" id="btnCloseNewProject">X</button>
       </div>
       <form id="newProjectForm" class="form-grid">
         <label class="field">
@@ -529,15 +529,15 @@
         </label>
         <label class="field">
           <span>Scope &amp; Constraints (Optional)</span>
-          <textarea id="npScope" rows="2" class="input" placeholder="Target BOM, CAD constraints, sensors, software interfaces…"></textarea>
+          <textarea id="npScope" rows="2" class="input" placeholder="Target BOM, CAD constraints, sensors, software interfaces..."></textarea>
         </label>
         <div class="grid-2">
           <label class="field">
             <span>Gate Profile</span>
             <select id="npGateProfile" class="input">
-              <option value="rapid">Rapid (Software / Prototype — Zero Gates)</option>
+              <option value="rapid">Rapid (Software / Prototype - Zero Gates)</option>
               <option value="advisory">Advisory (Checklist, Non-Blocking)</option>
-              <option value="strict" selected>Strict (Physical Hardware G0→G6)</option>
+              <option value="strict" selected>Strict (Physical Hardware G0->G6)</option>
             </select>
           </label>
           <label class="field">
@@ -561,7 +561,7 @@
     <div class="modal-card modal-wide">
       <div class="card-head">
         <h2 id="inspectModalTitle">Inspector</h2>
-        <button class="btn btn-ghost" id="btnCloseInspect">✕</button>
+        <button class="btn btn-ghost" id="btnCloseInspect">X</button>
       </div>
       <pre id="inspectModalBody" class="code-out code-tall"></pre>
     </div>

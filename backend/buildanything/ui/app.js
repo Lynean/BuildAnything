@@ -1,4 +1,4 @@
-// BuildAnything Mission Control — Zero-build ES Module SPA
+// BuildAnything Mission Control - Zero-build ES Module SPA
 // AI-First Engineering Platform with Human High-Authority Observer & Workflow Authoring Controls
 
 const state = {
@@ -137,7 +137,7 @@ function connectSSE() {
   const dot = $("#sseDot");
   const label = $("#sseLabel");
   dot.className = "dot dot-idle";
-  label.textContent = "Connecting…";
+  label.textContent = "Connecting...";
 
   const es = new EventSource(`/api/projects/${encodeURIComponent(state.projectId)}/events/stream`);
   state.sse = es;
@@ -164,7 +164,7 @@ function connectSSE() {
   };
   es.onerror = () => {
     dot.className = "dot dot-idle";
-    label.textContent = "Reconnecting…";
+    label.textContent = "Reconnecting...";
   };
 }
 
@@ -178,9 +178,9 @@ function renderAll() {
   // Header
   const gProf = (pol.gate_profile || st?.gateProfile || "strict").toUpperCase();
   const bMode = (pol.builder_mode || st?.builderMode || "hybrid").replace("_", " ").toUpperCase();
-  $("#hdrGate").textContent = st ? `${st.currentGate} · ${gProf}` : "—";
-  const cachePct = st?.telemetry?.cacheHitRate != null ? `${Math.round(st.telemetry.cacheHitRate * 100)}%` : "—";
-  $("#hdrSpend").textContent = st ? `$${Number(st.spentUsd || 0).toFixed(2)} / $${Number(st.limitUsd || 20).toFixed(0)} · ${cachePct}` : "—";
+  $("#hdrGate").textContent = st ? `${st.currentGate} | ${gProf}` : "-";
+  const cachePct = st?.telemetry?.cacheHitRate != null ? `${Math.round(st.telemetry.cacheHitRate * 100)}%` : "-";
+  $("#hdrSpend").textContent = st ? `$${Number(st.spentUsd || 0).toFixed(2)} / $${Number(st.limitUsd || 20).toFixed(0)} | ${cachePct}` : "-";
   const gpBadge = $("#ovGateProfileBadge");
   if (gpBadge) {
     gpBadge.textContent = gProf;
@@ -196,7 +196,7 @@ function renderAll() {
   $("#bridgeAutoBadge").className = `badge ${autoOn ? "badge-cyan" : "badge-amber"}`;
 
   const paused = Boolean(pol.paused);
-  $("#btnPauseTop").textContent = paused ? "Resume HQ ▶" : "Pause HQ";
+  $("#btnPauseTop").textContent = paused ? "Resume HQ" : "Pause HQ";
   $("#btnPauseTop").className = `btn ${paused ? "btn-success" : "btn-warn"}`;
 
   // Sidebar counters
@@ -224,7 +224,7 @@ function renderOverview() {
 
   const d = st.deliverables || {};
   $("#ovDeliverablesSummary").textContent =
-    `${d.parts || 0} parts · ${d.components || 0} components · ${d.nets || 0} nets · ${(d.devices || []).length} devices · ${d.simulationRuns || 0} sim runs`;
+    `${d.parts || 0} parts | ${d.components || 0} components | ${d.nets || 0} nets | ${(d.devices || []).length} devices | ${d.simulationRuns || 0} sim runs`;
 
   // Gate Rail
   const rail = $("#gateRail");
@@ -234,7 +234,7 @@ function renderOverview() {
     const div = document.createElement("div");
     div.className = `gate-node ${g.approved ? "approved" : ""} ${isCur ? "current" : ""}`;
     div.innerHTML = `
-      <div class="gate-id"><span>${esc(g.id)}</span><span>${g.approved ? "✓" : isCur ? "●" : "○"}</span></div>
+      <div class="gate-id"><span>${esc(g.id)}</span><span>${g.approved ? "OK" : isCur ? "ACT" : "--"}</span></div>
       <div class="gate-name">${esc(g.name)}</div>
     `;
     div.title = `Click to inspect ${g.id} gate report`;
@@ -255,7 +255,7 @@ function renderOverview() {
         <span class="dept-name">${esc(dept)}</span>
         <span class="badge badge-muted">$${spent}</span>
       </div>
-      <div class="muted small">Active on team · AI-driven with human override</div>
+      <div class="muted small">Active on team | AI-driven with human override</div>
       <div class="btn-row">
         <button class="btn btn-sm btn-secondary" data-cmd-dept="${esc(dept)}">Command</button>
       </div>
@@ -327,8 +327,8 @@ function renderOverview() {
             <div class="item-head">
               <div>
                 <span class="item-title">${esc(it.title)}</span>
-                <span class="badge ${badgeCls}">${esc(it.kind)} · ${esc(it.status)}</span>
-                <span class="badge badge-muted">${esc(it.department)} · ${esc(it.by)}</span>
+                <span class="badge ${badgeCls}">${esc(it.kind)} | ${esc(it.status)}</span>
+                <span class="badge badge-muted">${esc(it.department)} | ${esc(it.by)}</span>
               </div>
               <span class="muted small">${esc((it.at || "").slice(11, 19))}</span>
             </div>
@@ -357,7 +357,7 @@ function renderWorkflowTab() {
   const list = $("#directiveList");
   const dirs = state.workflow?.directives || [];
   if (!dirs.length) {
-    list.innerHTML = '<div class="muted small">No custom directives yet. Add a workflow guardrail above—departments automatically read it on every run.</div>';
+    list.innerHTML = '<div class="muted small">No custom directives yet. Add a workflow guardrail above-departments automatically read it on every run.</div>';
     return;
   }
   list.innerHTML = "";
@@ -370,7 +370,7 @@ function renderWorkflowTab() {
           <span class="item-title">${esc(d.title)}</span>
           <span class="badge ${d.authority === "human" ? "badge-cyan" : "badge-purple"}">${esc(d.authority)}</span>
           ${d.locked ? '<span class="badge badge-amber">LOCKED</span>' : ""}
-          <span class="badge badge-muted">${esc(d.target)} · ${esc(d.stage)} · P${d.priority}</span>
+          <span class="badge badge-muted">${esc(d.target)} | ${esc(d.stage)} | P${d.priority}</span>
           ${!d.enabled ? '<span class="badge badge-red">DISABLED</span>' : ""}
         </div>
         <div class="btn-row">
@@ -432,8 +432,8 @@ function renderConnectorsTab() {
           </div>
         </div>
         <div class="muted small">${esc(c.summary || "")}</div>
-        <div class="small"><strong>Departments:</strong> ${(c.departments || []).map(esc).join(", ") || "—"}</div>
-        <div class="small"><strong>Operations:</strong> ${ops.map((o) => `<code>${esc(o.name)}${o.writes ? "*" : ""}</code>`).join(" ") || "—"}</div>
+        <div class="small"><strong>Departments:</strong> ${(c.departments || []).map(esc).join(", ") || "-"}</div>
+        <div class="small"><strong>Operations:</strong> ${ops.map((o) => `<code>${esc(o.name)}${o.writes ? "*" : ""}</code>`).join(" ") || "-"}</div>
         ${missing.length ? `<div class="small" style="color:var(--amber)"><strong>Missing config fields:</strong> ${missing.map(esc).join(", ")}</div>` : ""}
       `;
 
@@ -486,7 +486,7 @@ function renderConnectorsTab() {
           let params = {};
           try { params = JSON.parse(play.querySelector("input").value || "{}"); } catch { return toast("Invalid JSON params", true); }
           out.classList.remove("hidden");
-          out.textContent = "Calling…";
+          out.textContent = "Calling...";
           try {
             const res = await api(`/api/connections/${encodeURIComponent(c.id)}/call`, {
               method: "POST",
@@ -547,7 +547,7 @@ function renderConnectorsTab() {
           </div>
         </div>
         <div class="muted small">${esc(b.summary || "")}</div>
-        <div class="small"><strong>By:</strong> ${esc(b.decision?.by || b.proposed_by || "—")} · <strong>Hash:</strong> <code>${esc(b.hash || "")}</code></div>
+        <div class="small"><strong>By:</strong> ${esc(b.decision?.by || b.proposed_by || "-")} | <strong>Hash:</strong> <code>${esc(b.hash || "")}</code></div>
       `;
       card.querySelector("[data-code]").addEventListener("click", async () => {
         try {
@@ -644,7 +644,7 @@ function renderActivity() {
       const evId = btn.dataset.explainEv;
       if (!state.projectId || !evId) return;
       btn.disabled = true;
-      btn.textContent = "…";
+      btn.textContent = "...";
       setMentorOpen(true);
       try {
         const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/mentor/explain`, {
@@ -800,7 +800,7 @@ function renderMentor() {
         </div>
         <div class="btn-row">
           <span class="ev-time">${esc(t)}</span>
-          ${n.triggerEventId ? `<button class="btn btn-xs btn-ghost" data-reexplain="${esc(n.triggerEventId)}" title="Re-explain at current depth">↻</button>` : ""}
+          ${n.triggerEventId ? `<button class="btn btn-xs btn-ghost" data-reexplain="${esc(n.triggerEventId)}" title="Re-explain at current depth">Redo</button>` : ""}
         </div>
       </div>
 
@@ -812,7 +812,7 @@ function renderMentor() {
         </ul>` : ""}
 
       <div class="mentor-reason">
-        <div class="mentor-reason-label">Why · Reasoning</div>
+        <div class="mentor-reason-label">Why | Reasoning</div>
         <div>${esc(n.reasoning)}</div>
       </div>
 
@@ -839,7 +839,7 @@ function renderMentor() {
         </div>` : ""}
 
       <form class="mentor-inline-ask" data-note-id="${esc(n.id)}">
-        <input class="input" placeholder="Ask Mentor about this step…" />
+        <input class="input" placeholder="Ask Mentor about this step..." />
         <button type="submit" class="btn btn-xs btn-purple">Ask</button>
       </form>
     `;
@@ -878,7 +878,7 @@ function renderMentor() {
       const q = inp.value.trim();
       if (!q) return;
       btn.disabled = true;
-      btn.textContent = "…";
+      btn.textContent = "...";
       try {
         await askMentorQuestion(q, n.id);
         inp.value = "";
@@ -962,7 +962,7 @@ function renderFileList() {
     const up = document.createElement("button");
     up.className = "file-row";
     const parent = state.filePath.includes("/") ? state.filePath.slice(0, state.filePath.lastIndexOf("/")) : "";
-    up.innerHTML = `<span>⬆ .. (${esc(state.filePath)})</span>`;
+    up.innerHTML = `<span>[UP] .. (${esc(state.filePath)})</span>`;
     up.addEventListener("click", () => loadFiles(parent));
     list.appendChild(up);
   }
@@ -976,7 +976,7 @@ function renderFileList() {
     const p = typeof f === "string" ? f : (f.path || f.name || "");
     const btn = document.createElement("button");
     btn.className = "file-row";
-    btn.innerHTML = `<span>${isDir ? "📁 " : "📄 "}${esc(name)}</span>`;
+    btn.innerHTML = `<span>${isDir ? "[DIR] " : "[FILE] "}${esc(name)}</span>`;
     btn.addEventListener("click", () => (isDir ? loadFiles(p) : previewFile(p, btn)));
     list.appendChild(btn);
   }
@@ -995,7 +995,7 @@ async function previewFile(path, btnEl) {
     box.innerHTML = `<img src="${rawUrl}" alt="${esc(path)}" />`;
     return;
   }
-  box.textContent = "Loading…";
+  box.textContent = "Loading...";
   try {
     const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/files/content?path=${encodeURIComponent(path)}`);
     if (res.kind === "image" && res.data) {
@@ -1010,7 +1010,7 @@ async function previewFile(path, btnEl) {
       box.innerHTML = `<pre class="code-out code-tall">${esc(res.content || JSON.stringify(res, null, 2))}</pre>`;
     }
   } catch (err) {
-    box.innerHTML = `<div class="muted small">Binary or non-text file (${esc(err.message)}). Use Open Raw ↗ to download.</div>`;
+    box.innerHTML = `<div class="muted small">Binary or non-text file (${esc(err.message)}). Use Open Raw to download.</div>`;
   }
 }
 
@@ -1062,7 +1062,7 @@ $("#btnPauseTop").addEventListener("click", async () => {
 $("#btnAdvanceTop").addEventListener("click", async () => {
   if (!state.projectId) return;
   $("#btnAdvanceTop").disabled = true;
-  toast("Stepping AI workflow…");
+  toast("Stepping AI workflow...");
   try {
     const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/hq/advance`, {
       method: "POST", body: JSON.stringify({ max_steps: 1, immediate: true }),
@@ -1077,7 +1077,7 @@ $("#btnRunAutopilot").addEventListener("click", async () => {
   if (!state.projectId) return;
   const pol = state.workflow?.policy || {};
   $("#btnRunAutopilot").disabled = true;
-  toast("AI Autopilot running…");
+  toast("AI Autopilot running...");
   try {
     const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/autopilot`, {
       method: "POST",
@@ -1162,7 +1162,7 @@ $("#deptCmdForm").addEventListener("submit", async (e) => {
   const out = $("#cmdReplyBox");
   btn.disabled = true;
   out.classList.remove("hidden");
-  out.textContent = `Running ${dept}…`;
+  out.textContent = `Running ${dept}...`;
   try {
     const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/departments/${encodeURIComponent(dept)}/run`, {
       method: "POST",
@@ -1190,7 +1190,7 @@ $("#externalServiceForm").addEventListener("submit", async (e) => {
   const out = $("#extReplyBox");
   btn.disabled = true;
   out.classList.remove("hidden");
-  out.textContent = "External Service researching, authoring, auditing & connecting…";
+  out.textContent = "External Service researching, authoring, auditing & connecting...";
   try {
     const res = await api("/api/services/external", {
       method: "POST",
@@ -1290,7 +1290,7 @@ $("#btnMentorBackfill")?.addEventListener("click", async () => {
   if (!state.projectId) return;
   const btn = $("#btnMentorBackfill");
   btn.disabled = true;
-  toast("Mentor explaining recent completed tasks…");
+  toast("Mentor explaining recent completed tasks...");
   try {
     const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/mentor/explain`, {
       method: "POST",
@@ -1320,7 +1320,7 @@ $("#mentorGeneralForm")?.addEventListener("submit", async (e) => {
   const q = inp.value.trim();
   if (!q || !state.projectId) return;
   btn.disabled = true;
-  btn.textContent = "…";
+  btn.textContent = "...";
   try {
     await askMentorQuestion(q, "");
     inp.value = "";
