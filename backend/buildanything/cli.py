@@ -55,6 +55,8 @@ def _parser() -> argparse.ArgumentParser:
     p_create.add_argument("--aim", default="")
     p_create.add_argument("--scope", default="")
     p_create.add_argument("--limit", type=float, default=None, help="AI spend limit in USD.")
+    p_create.add_argument("--gate-profile", choices=["rapid", "advisory", "strict"], default=None, help="Gate enforcement profile (rapid, advisory, strict).")
+    p_create.add_argument("--builder-mode", choices=["hybrid", "external_ai", "internal_agents"], default=None, help="Builder mode (hybrid, external_ai, internal_agents).")
 
     # status
     p_status = sub.add_parser("status", help="Show compact project status snapshot.")
@@ -155,6 +157,18 @@ def _parser() -> argparse.ArgumentParser:
     p_wf.add_argument("action", choices=["get", "set_policy", "list_directives", "save_directive", "remove_directive", "activity"])
     p_wf.add_argument("--params", default="{}", help="JSON object of action parameters.")
 
+    p_cb = sub.add_parser("cobuilder", help="External-AI Co-Builder loop (context, summary, log, deliverable, verify).")
+    p_cb.add_argument("project_id")
+    p_cb.add_argument("action", choices=["context", "summary", "log", "deliverable", "verify"])
+    p_cb.add_argument("--params", default="{}", help="JSON object of action parameters.")
+    p_cb.add_argument("--actor", default="external_ai", help="Co-Builder actor name (default external_ai).")
+
+    p_mnt = sub.add_parser("mentor", help="Parallel interactive Mentor (summary, config, explain, record, ask).")
+    p_mnt.add_argument("project_id")
+    p_mnt.add_argument("action", choices=["summary", "config", "explain", "record", "ask"])
+    p_mnt.add_argument("--params", default="{}", help="JSON object of action parameters.")
+    p_mnt.add_argument("--actor", default="human")
+
     # approve-gate
     p_gate = sub.add_parser("approve-gate", help="Approve the current or specified stage gate.")
     p_gate.add_argument("project_id")
@@ -202,7 +216,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "projects":
             _print(eng.list_projects(include_disconnected=args.all))
         elif args.cmd == "create":
-            _print(eng.create_project(name=args.name, aim=args.aim, scope=args.scope, limit_usd=args.limit, actor="cli"))
+            _print(
+                eng.create_project(
+                    name=args.name,
+                    aim=args.aim,
+                    scope=args.scope,
+                    limit_usd=args.limit,
+                    gate_profile=args.gate_profile,
+                    builder_mode=args.builder_mode,
+                    actor="cli",
+                )
+            )
         elif args.cmd == "status":
             _print(eng.status_snapshot(args.project_id))
         elif args.cmd == "advance":
@@ -275,6 +299,10 @@ def main(argv: list[str] | None = None) -> int:
             _print(asyncio.run(eng.bridges_action(args.action, json.loads(args.params or "{}"), actor="cli")))
         elif args.cmd == "workflow":
             _print(eng.workflow_action(args.project_id, args.action, json.loads(args.params or "{}"), actor="cli"))
+        elif args.cmd == "cobuilder":
+            _print(eng.cobuilder_action(args.project_id, args.action, json.loads(args.params or "{}"), actor=args.actor))
+        elif args.cmd == "mentor":
+            _print(asyncio.run(eng.mentor_action(args.project_id, args.action, json.loads(args.params or "{}"), actor=args.actor)))
         elif args.cmd == "approve-gate":
             _print(eng.approve_gate(args.project_id, gate=args.gate, actor="cli"))
         elif args.cmd == "report":

@@ -27,8 +27,8 @@
         <select id="projectSelect" class="select-input" aria-label="Select Project"></select>
         <button id="btnNewProject" class="btn btn-secondary" title="Create a new project">+ New Project</button>
 
-        <div class="metric-chip" title="Current Stage Gate">
-          <span class="metric-label">GATE</span>
+        <div class="metric-chip" title="Current Stage Gate & Gate Enforcement Profile">
+          <span class="metric-label">GATE / PROFILE</span>
           <span class="metric-val" id="hdrGate">—</span>
         </div>
         <div class="metric-chip" title="AI Spend / Limit & Prompt Cache Hit Rate">
@@ -36,6 +36,9 @@
           <span class="metric-val" id="hdrSpend">$0.00</span>
         </div>
 
+        <button id="btnMentorToggle" class="btn btn-purple active" title="Toggle parallel interactive Mentor panel">
+          Mentor <span class="badge badge-purple" id="hdrMentorCount">0</span>
+        </button>
         <button id="btnAutoConnectTop" class="btn btn-toggle" title="Toggle automatic connection of verified MCP bridges">
           Auto-Connect: <strong id="hdrAutoConnect">ON</strong>
         </button>
@@ -102,7 +105,9 @@
           <!-- Gate Pipeline G0-G6 -->
           <div class="card">
             <div class="card-head">
-              <h2>Stage Gate Pipeline (G0 → G6)</h2>
+              <div>
+                <h2>Stage Gate Pipeline (G0 → G6) <span class="badge badge-cyan" id="ovGateProfileBadge">STRICT</span> <span class="badge badge-purple" id="ovBuilderModeBadge">HYBRID</span></h2>
+              </div>
               <span class="muted small" id="ovNextAction">Next action: —</span>
             </div>
             <div id="gateRail" class="gate-rail"></div>
@@ -125,6 +130,18 @@
               </div>
               <div id="blockerList" class="stack"></div>
             </div>
+          </div>
+
+          <!-- External-AI Co-Builder In-the-Loop Card -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>External-AI Co-Builder Activity &amp; Verifications</h2>
+                <p class="muted small">Live ledger-tracked steps, deliverables, and deterministic test runs logged by external AI Co-Builders (Antigravity / MCP / CLI).</p>
+              </div>
+              <span class="badge badge-cyan" id="ovCobuilderCount">0 events</span>
+            </div>
+            <div id="cobuilderList" class="stack"></div>
           </div>
         </section>
 
@@ -151,6 +168,22 @@
                     <option value="ai_first">AI-First (Autonomous, Human Overrides)</option>
                     <option value="supervised">Supervised (Auto-connect safe tools, pause at major gates)</option>
                     <option value="manual">Manual (Human approves every step)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Gate Enforcement Profile</span>
+                  <select id="polGateProfile" class="input">
+                    <option value="rapid">Rapid (Zero-Gate Direct — best for Software &amp; Prototypes)</option>
+                    <option value="advisory">Advisory (Checklist visible, non-blocking)</option>
+                    <option value="strict">Strict (Full Hardware G0→G6 Safety &amp; BOM Gates)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Builder Mode (Who Builds)</span>
+                  <select id="polBuilderMode" class="input">
+                    <option value="hybrid">Hybrid (External AI Co-Builder + Internal Agents)</option>
+                    <option value="external_ai">External AI Co-Builder First (Fastest / $0 inner LLM)</option>
+                    <option value="internal_agents">Internal BuildAnything Agents Only</option>
                   </select>
                 </label>
                 <label class="field">
@@ -257,6 +290,7 @@
               <input id="dirTitle" class="input" placeholder="Directive title (e.g., Internal ToF Packaging)" required />
               <select id="dirTarget" class="input">
                 <option value="All">All Departments</option>
+                <option value="Co-Builder">Co-Builder (External AI)</option>
                 <option value="Mechanical">Mechanical</option>
                 <option value="Electrical">Electrical</option>
                 <option value="Software">Software</option>
@@ -344,6 +378,7 @@
             </div>
             <div class="btn-row">
               <button class="btn btn-ghost filter-btn active" data-filter="all">All</button>
+              <button class="btn btn-ghost filter-btn" data-filter="cobuilder">Co-Builder</button>
               <button class="btn btn-ghost filter-btn" data-filter="agents">Agents &amp; Spend</button>
               <button class="btn btn-ghost filter-btn" data-filter="connectors">Connectors &amp; Bridges</button>
               <button class="btn btn-ghost filter-btn" data-filter="workflow">Workflow &amp; Gates</button>
@@ -421,6 +456,58 @@
           </div>
         </section>
       </main>
+
+      <!-- Right Parallel Interactive Mentor Panel (Separate from Build Workflow) -->
+      <aside id="mentorDrawer" class="mentor-drawer" aria-label="Parallel Interactive Mentor">
+        <div class="mentor-head">
+          <div class="mentor-title-row">
+            <div class="mentor-title">
+              <span>Mentor</span>
+              <span class="badge badge-purple">PARALLEL · READ-ONLY</span>
+            </div>
+            <div class="btn-row">
+              <button id="btnMentorAuto" class="btn btn-xs btn-toggle" title="Auto-explain every completed department task in parallel">Auto: ON</button>
+              <button id="btnMentorClose" class="btn btn-xs btn-ghost" title="Collapse Mentor panel">✕</button>
+            </div>
+          </div>
+
+          <div class="mentor-controls">
+            <div class="depth-group" role="group" aria-label="Explanation depth">
+              <button class="depth-btn active" data-depth="plain">Plain</button>
+              <button class="depth-btn" data-depth="engineer">Engineer</button>
+              <button class="depth-btn" data-depth="deep_dive">Deep Dive</button>
+            </div>
+            <button id="btnMentorBackfill" class="btn btn-xs btn-purple" title="Explain recent completed department tasks">
+              Explain Recent (<span id="mentorPendingCnt">0</span>)
+            </button>
+          </div>
+
+          <div class="mentor-filters" id="mentorDeptFilters">
+            <button class="m-filter active" data-mdept="all">All</button>
+            <button class="m-filter" data-mdept="Mechanical">Mechanical</button>
+            <button class="m-filter" data-mdept="Electrical">Electrical</button>
+            <button class="m-filter" data-mdept="Software">Software</button>
+            <button class="m-filter" data-mdept="Co-Builder">Co-Builder</button>
+            <button class="m-filter" data-mdept="Gate">Gate</button>
+          </div>
+        </div>
+
+        <div id="mentorFeed" class="mentor-feed">
+          <div class="muted small">Select a project to see live Mentor explanations as departments finish work.</div>
+        </div>
+
+        <div class="mentor-footer">
+          <div class="mentor-quick-row">
+            <button class="quick-q" data-q="Summarize the architecture and why we chose these components">Architecture?</button>
+            <button class="quick-q" data-q="What are the biggest engineering risks or assumptions right now?">Top risks?</button>
+            <button class="quick-q" data-q="Walk me through the latest verification and test results">Test summary?</button>
+          </div>
+          <form id="mentorGeneralForm" class="mentor-ask-form">
+            <input id="mentorGeneralInput" class="input" placeholder="Ask Mentor why anything was built…" />
+            <button type="submit" class="btn btn-purple btn-sm" id="btnMentorGeneralAsk">Ask</button>
+          </form>
+        </div>
+      </aside>
     </div>
   </div>
 
@@ -444,6 +531,24 @@
           <span>Scope &amp; Constraints (Optional)</span>
           <textarea id="npScope" rows="2" class="input" placeholder="Target BOM, CAD constraints, sensors, software interfaces…"></textarea>
         </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>Gate Profile</span>
+            <select id="npGateProfile" class="input">
+              <option value="rapid">Rapid (Software / Prototype — Zero Gates)</option>
+              <option value="advisory">Advisory (Checklist, Non-Blocking)</option>
+              <option value="strict" selected>Strict (Physical Hardware G0→G6)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Builder Mode</span>
+            <select id="npBuilderMode" class="input">
+              <option value="hybrid" selected>Hybrid (External AI + Internal)</option>
+              <option value="external_ai">External AI Co-Builder</option>
+              <option value="internal_agents">Internal Agents Only</option>
+            </select>
+          </label>
+        </div>
         <div class="btn-row">
           <button type="submit" class="btn btn-primary">Create Project</button>
         </div>

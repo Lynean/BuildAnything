@@ -21,9 +21,13 @@ from . import gates, headquarters as hq, mcp_bridges, skills as skillbook
 from .ledger import Actor, Ledger, LedgerError
 from .shape import DEPARTMENT_TYPES
 
-VALID_TARGETS = ("All", *DEPARTMENT_TYPES, "External Service", "Internal Service")
+VALID_TARGETS = ("All", *DEPARTMENT_TYPES, "External Service", "Internal Service", "Co-Builder")
+VALID_GATE_PROFILES = ("rapid", "advisory", "strict")
+VALID_BUILDER_MODES = ("hybrid", "external_ai", "internal_agents")
 DEFAULT_WORKFLOW_POLICY: dict[str, Any] = {
     "mode": "ai_first",  # "ai_first" | "supervised" | "manual"
+    "gate_profile": "strict",  # "rapid" | "advisory" | "strict"
+    "builder_mode": "hybrid",  # "hybrid" | "external_ai" | "internal_agents"
     "auto_confirm_verified": True,
     "auto_decide_findings": "fix_high_med",
     "max_spend_usd": 20.0,
@@ -143,6 +147,28 @@ def directives_for_department(ledger: Ledger, department: str) -> str:
     return "\n".join(lines)
 
 
+def gate_profile(ledger: Ledger) -> str:
+    """Project gate enforcement profile: 'rapid' (zero-gate direct), 'advisory' (non-blocking), or 'strict' (full G0-G6)."""
+    prof = DEFAULT_WORKFLOW_POLICY["gate_profile"]
+    for ev in ledger.events():
+        if ev["kind"] == "workflow.policy_set" and ev["actor"]["kind"] == "human":
+            val = ev["data"].get("gate_profile")
+            if val in VALID_GATE_PROFILES:
+                prof = val
+    return prof
+
+
+def builder_mode(ledger: Ledger) -> str:
+    """Who builds code/deliverables: 'hybrid' (external AI + internal agents), 'external_ai', or 'internal_agents'."""
+    mode = DEFAULT_WORKFLOW_POLICY["builder_mode"]
+    for ev in ledger.events():
+        if ev["kind"] == "workflow.policy_set" and ev["actor"]["kind"] == "human":
+            val = ev["data"].get("builder_mode")
+            if val in VALID_BUILDER_MODES:
+                mode = val
+    return mode
+
+
 def project_policy(ledger: Ledger, app_ledger: Ledger) -> dict[str, Any]:
     """Combined autonomy & authority policy for the project and app-level connectors."""
     pol = dict(DEFAULT_WORKFLOW_POLICY)
@@ -160,7 +186,7 @@ def project_policy(ledger: Ledger, app_ledger: Ledger) -> dict[str, Any]:
 
 
 def set_project_policy(ledger: Ledger, app_ledger: Ledger, patch: dict[str, Any], actor: Actor) -> dict[str, Any]:
-    """Human high-authority policy update spanning project autopilot defaults, pause, and auto-connect."""
+    """Human high-authority policy update spanning project autopilot defaults, gate profile, pause, and auto-connect."""
     if "paused" in patch and patch["paused"] is not None:
         ledger.append(actor, "hq.paused", paused=bool(patch["paused"]))
     if "auto_connect_bridges" in patch and patch["auto_connect_bridges"] is not None:
@@ -171,6 +197,16 @@ def set_project_policy(ledger: Ledger, app_ledger: Ledger, patch: dict[str, Any]
     proj_fields: dict[str, Any] = {}
     if "mode" in patch and patch["mode"] in ("ai_first", "supervised", "manual"):
         proj_fields["mode"] = patch["mode"]
+    if "gate_profile" in patch and patch["gate_profile"] is not None:
+        gp = str(patch["gate_profile"]).strip().lower()
+        if gp not in VALID_GATE_PROFILES:
+            raise WorkflowError(f"gate_profile must be one of: {', '.join(VALID_GATE_PROFILES)}.")
+        proj_fields["gate_profile"] = gp
+    if "builder_mode" in patch and patch["builder_mode"] is not None:
+        bm = str(patch["builder_mode"]).strip().lower()
+        if bm not in VALID_BUILDER_MODES:
+            raise WorkflowError(f"builder_mode must be one of: {', '.join(VALID_BUILDER_MODES)}.")
+        proj_fields["builder_mode"] = bm
     if "auto_confirm_verified" in patch and patch["auto_confirm_verified"] is not None:
         proj_fields["auto_confirm_verified"] = bool(patch["auto_confirm_verified"])
     if "auto_decide_findings" in patch and patch["auto_decide_findings"] in ("fix_high_med", "fix_all", "accept_all", "stop"):
@@ -247,7 +283,13 @@ def _summarize_event(ev: dict[str, Any]) -> str:
     if kind == "workflow.directive_saved":
         return f"Directive saved ({d.get('target')}): {d.get('title')}"
     if kind == "workflow.policy_set":
-        return f"Workflow policy updated by {who}"
+        parts = [f"{k}={v}" for k, v in d.items() if k in ("mode", "gate_profile", "builder_mode", "max_spend_usd", "stop_before_gate")]
+        return f"Workflow policy updated ({', '.join(parts) or 'settings'}) by {who}"
+    if kind.startswith("cobuilder."):
+        sub = kind.split(".", 1)[1]
+        status = f" [{d.get('status')}]" if d.get("status") else ""
+        dept = f"{d.get('department')} · " if d.get("department") else ""
+        return f"[Co-Builder:{sub}]{status} {dept}{d.get('title', '')} — {str(d.get('summary', ''))[:120]}"
     if kind == "bridges.auto_set":
         return f"Auto-connect MCP bridges set to {'ON' if d.get('on') else 'OFF'}"
     if kind == "hq.paused":

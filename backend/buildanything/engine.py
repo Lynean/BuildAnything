@@ -166,8 +166,12 @@ class BuildAnythingEngine:
         aim: str = "",
         scope: str = "",
         limit_usd: float | None = None,
+        gate_profile: str | None = None,
+        builder_mode: str | None = None,
         actor: str | None = None,
     ) -> dict[str, Any]:
+        from . import workflow as wf
+
         if not name.strip():
             raise EngineError("A project needs a name.")
         slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60] or "project"
@@ -182,6 +186,16 @@ class BuildAnythingEngine:
             if limit_usd <= 0:
                 raise EngineError("limit_usd must be positive.")
             led.append(who, "limit.changed", usd=float(limit_usd))
+        patch: dict[str, Any] = {}
+        if gate_profile:
+            patch["gate_profile"] = gate_profile
+        if builder_mode:
+            patch["builder_mode"] = builder_mode
+        if patch:
+            try:
+                wf.set_project_policy(led, self.app_ledger, patch, who)
+            except wf.WorkflowError as exc:
+                raise EngineError(str(exc)) from exc
         workspace.init(path)
         workspace.commit(path, "Create project")
         return self.status_snapshot(project_id)
@@ -283,6 +297,8 @@ class BuildAnythingEngine:
                 for g in gates.plan(state)
             ],
             "paused": hq.paused(events),
+            "gateProfile": self._gate_profile(led),
+            "builderMode": self._builder_mode(led),
             "nextAction": hq.next_action(led),
             "running": hq.work_view(led).get("running", []),
             "needs": hq.needs(led),
@@ -1583,3 +1599,137 @@ class BuildAnythingEngine:
         except wf.WorkflowError as exc:
             raise EngineError(str(exc)) from exc
         raise EngineError(f"Unknown workflow action: {action!r}")
+
+    def _gate_profile(self, led: Ledger) -> str:
+        from . import workflow as wf
+
+        return wf.gate_profile(led)
+
+    def _builder_mode(self, led: Ledger) -> str:
+        from . import workflow as wf
+
+        return wf.builder_mode(led)
+
+    # ---- External-AI Co-Builder In-the-Loop ----
+
+    def cobuilder_action(
+        self,
+        project_id: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        from . import cobuilder
+
+        led = self.ledger(project_id)
+        p = params or {}
+        if actor in ("human", "owner", "person", "gui", "cli"):
+            who = Actor.human(actor)
+        else:
+            who = Actor.agent(str(actor or "external_ai"))
+        try:
+            if action == "context":
+                return cobuilder.context(led, self.app_ledger, self.cloud_store, department=p.get("department"))
+            if action == "summary":
+                return cobuilder.summary(led, limit=int(p.get("limit", 30)))
+            if action in ("log", "deliverable"):
+                kind = "deliverable" if action == "deliverable" else str(p.get("kind", "step"))
+                return cobuilder.log_work(
+                    led,
+                    kind=kind,
+                    title=str(p.get("title", "")),
+                    summary_text=str(p.get("summary", "")),
+                    files=list(p.get("files") or []),
+                    department=str(p.get("department", "Software")),
+                    status=str(p.get("status", "ok")),
+                    metrics=dict(p.get("metrics") or {}),
+                    actor=who,
+                    commit=bool(p.get("commit", False)),
+                )
+            if action == "verify":
+                cmd = p.get("command")
+                if isinstance(cmd, str):
+                    import shlex
+                    cmd = shlex.split(cmd)
+                return cobuilder.run_verify(
+                    led,
+                    command=list(cmd or []),
+                    cwd_rel=str(p.get("cwd_rel", "")),
+                    title=str(p.get("title", "Deterministic Verification")),
+                    department=str(p.get("department", "Software")),
+                    timeout_s=int(p.get("timeout_s", 120)),
+                    actor=who,
+                )
+        except cobuilder.CobuilderError as exc:
+            raise EngineError(str(exc)) from exc
+        raise EngineError(f"Unknown cobuilder action: {action!r}")
+
+    # ---- Parallel Interactive Mentor ----
+
+    async def mentor_action(
+        self,
+        project_id: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        from . import mentor
+
+        led = self.ledger(project_id)
+        p = params or {}
+        who = Actor.human(actor or "human") if actor in (None, "human", "owner", "person", "gui", "cli") else Actor.agent(str(actor))
+        try:
+            if action in ("summary", "list"):
+                return mentor.summary(led, limit=int(p.get("limit", 30)))
+            if action == "config":
+                cfg = mentor.set_config(
+                    led,
+                    enabled=p.get("enabled") if "enabled" in p else None,
+                    auto_explain=p.get("auto_explain") if "auto_explain" in p else None,
+                    depth=p.get("depth"),
+                    max_spend_usd=p.get("max_spend_usd") if "max_spend_usd" in p else None,
+                    actor=who,
+                )
+                return {"config": cfg, "mentor": mentor.summary(led)}
+            if action == "explain":
+                ev_id = str(p.get("event_id") or "").strip()
+                use_llm = bool(p.get("use_llm", True))
+                if ev_id:
+                    return await mentor.explain_event(
+                        led,
+                        ev_id,
+                        depth=p.get("depth"),
+                        force=bool(p.get("force", False)),
+                        use_llm=use_llm,
+                    )
+                return await mentor.explain_recent(
+                    led,
+                    limit=int(p.get("limit", 5)),
+                    depth=p.get("depth"),
+                    use_llm=use_llm,
+                )
+            if action == "record":
+                return mentor.record_explanation(
+                    led,
+                    department=str(p.get("department", "Co-Builder")),
+                    headline=str(p.get("headline", "")),
+                    what_happened=list(p.get("what_happened") or []),
+                    reasoning=str(p.get("reasoning", "")),
+                    concepts=list(p.get("concepts") or []),
+                    watch_out=str(p.get("watch_out", "")),
+                    files=list(p.get("files") or []),
+                    trigger_event_id=str(p.get("trigger_event_id", "")),
+                    depth=str(p.get("depth", "plain")),
+                    actor=who,
+                )
+            if action == "ask":
+                return await mentor.ask_mentor(
+                    led,
+                    str(p.get("question", "")),
+                    note_id=str(p.get("note_id", "")),
+                    depth=p.get("depth"),
+                    use_llm=bool(p.get("use_llm", True)),
+                )
+        except mentor.MentorError as exc:
+            raise EngineError(str(exc)) from exc
+        raise EngineError(f"Unknown mentor action: {action!r}")

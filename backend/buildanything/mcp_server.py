@@ -418,8 +418,28 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         params: dict[str, Any] | None = None,
         actor: str = "ai",
     ) -> dict[str, Any]:
-        """Inspect or author project workflow directives, autonomy policy, and live activity feed. Human directives carry highest authority and cannot be overwritten by agents."""
+        """Inspect or author project workflow directives, gate profile (rapid/advisory/strict), builder mode (hybrid/external_ai/internal_agents), autonomy policy, and live activity feed. Human directives carry highest authority and cannot be overwritten by agents."""
         return eng.workflow_action(project_id, action=action, params=params, actor=actor)
+
+    @mcp.tool
+    def cobuilder_tool(
+        project_id: str,
+        action: Literal["context", "summary", "log", "deliverable", "verify"],
+        params: dict[str, Any] | None = None,
+        actor: str = "external_ai",
+    ) -> dict[str, Any]:
+        """First-class External-AI Co-Builder loop inside BuildAnything: read active locked human directives & pause state (context), log work steps or register deliverables into the ledger & Mission Control GUI (log / deliverable), run deterministic workspace verification checks (verify), or inspect co-builder history (summary)."""
+        return eng.cobuilder_action(project_id, action=action, params=params, actor=actor)
+
+    @mcp.tool(name="buildanything_mentor")
+    async def mentor_tool(
+        project_id: str,
+        action: Literal["summary", "config", "explain", "record", "ask"],
+        params: dict[str, Any] | None = None,
+        actor: str = "external_ai",
+    ) -> dict[str, Any]:
+        """Parallel read-only Mentor agent: explain what a department built and why (explain / record), answer interactive follow-up questions (ask), inspect Mentor notes (summary), or configure depth/auto-explain (config)."""
+        return await eng.mentor_action(project_id, action=action, params=params, actor=actor)
 
     # ---- MCP Resources ----
 

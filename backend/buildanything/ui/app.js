@@ -9,6 +9,8 @@ const state = {
   filePath: "",
   activeTab: "overview",
   activityFilter: "all",
+  mentorOpen: true,
+  mentorDeptFilter: "all",
   sse: null,
 };
 
@@ -82,9 +84,12 @@ async function loadProjects(preferredId = null) {
     opt.textContent = `${p.name} (${p.id})`;
     sel.appendChild(opt);
   }
+  const qsProj = new URLSearchParams(window.location.search).get("project");
   const nextId =
     preferredId && state.projects.some((p) => p.id === preferredId)
       ? preferredId
+      : qsProj && state.projects.some((p) => p.id === qsProj)
+      ? qsProj
       : state.projectId && state.projects.some((p) => p.id === state.projectId)
       ? state.projectId
       : state.projects[0].id;
@@ -144,6 +149,8 @@ function connectSSE() {
       if (state.workflow) {
         state.workflow.status = payload.status;
         state.workflow.policy = payload.policy;
+        if (payload.cobuilder) state.workflow.cobuilder = payload.cobuilder;
+        if (payload.mentor) state.workflow.mentor = payload.mentor;
         state.workflow.activity = payload.activity;
         renderAll();
       } else {
@@ -169,9 +176,18 @@ function renderAll() {
   const pol = wf.policy || {};
 
   // Header
-  $("#hdrGate").textContent = st ? `${st.currentGate} · ${st.currentStage}` : "—";
+  const gProf = (pol.gate_profile || st?.gateProfile || "strict").toUpperCase();
+  const bMode = (pol.builder_mode || st?.builderMode || "hybrid").replace("_", " ").toUpperCase();
+  $("#hdrGate").textContent = st ? `${st.currentGate} · ${gProf}` : "—";
   const cachePct = st?.telemetry?.cacheHitRate != null ? `${Math.round(st.telemetry.cacheHitRate * 100)}%` : "—";
   $("#hdrSpend").textContent = st ? `$${Number(st.spentUsd || 0).toFixed(2)} / $${Number(st.limitUsd || 20).toFixed(0)} · ${cachePct}` : "—";
+  const gpBadge = $("#ovGateProfileBadge");
+  if (gpBadge) {
+    gpBadge.textContent = gProf;
+    gpBadge.className = `badge ${gProf === "RAPID" ? "badge-green" : gProf === "ADVISORY" ? "badge-amber" : "badge-cyan"}`;
+  }
+  const bmBadge = $("#ovBuilderModeBadge");
+  if (bmBadge) bmBadge.textContent = bMode;
 
   const autoOn = pol.auto_connect_bridges !== false;
   $("#hdrAutoConnect").textContent = autoOn ? "ON" : "MANUAL";
@@ -196,6 +212,7 @@ function renderAll() {
   renderConnectorsTab();
   renderActivity();
   renderReviewTab();
+  renderMentor();
 }
 
 function renderOverview() {
@@ -287,11 +304,48 @@ function renderOverview() {
       )
       .join("");
   }
+
+  // External-AI Co-Builder Activity Card
+  const cb = state.workflow?.cobuilder || { totalEvents: 0, recent: [] };
+  const cbCnt = $("#ovCobuilderCount");
+  if (cbCnt) cbCnt.textContent = `${cb.totalEvents || 0} event${cb.totalEvents === 1 ? "" : "s"}`;
+  const cbList = $("#cobuilderList");
+  if (cbList) {
+    const items = cb.recent || [];
+    if (!items.length) {
+      cbList.innerHTML = '<div class="muted small">No external AI Co-Builder steps logged yet. External agents (Antigravity / MCP / CLI) can call <code>cobuilder_tool</code> to build directly in-the-loop with $0 inner LLM cost.</div>';
+    } else {
+      cbList.innerHTML = items
+        .slice(0, 12)
+        .map((it) => {
+          const badgeCls = it.status === "fail" ? "badge-red" : it.status === "pass" || it.kind === "deliverable" ? "badge-green" : "badge-cyan";
+          const filesHtml = (it.files || []).length
+            ? `<div class="small muted">Files: ${(it.files || []).map((f) => `<code>${esc(f)}</code>`).join(" ")}</div>`
+            : "";
+          return `
+          <div class="item-card ${it.status === "fail" ? "rejected" : "connected"}">
+            <div class="item-head">
+              <div>
+                <span class="item-title">${esc(it.title)}</span>
+                <span class="badge ${badgeCls}">${esc(it.kind)} · ${esc(it.status)}</span>
+                <span class="badge badge-muted">${esc(it.department)} · ${esc(it.by)}</span>
+              </div>
+              <span class="muted small">${esc((it.at || "").slice(11, 19))}</span>
+            </div>
+            ${it.summary ? `<div class="small">${esc(it.summary)}</div>` : ""}
+            ${filesHtml}
+          </div>`;
+        })
+        .join("");
+    }
+  }
 }
 
 function renderWorkflowTab() {
   const pol = state.workflow?.policy || {};
   $("#polMode").value = pol.mode || "ai_first";
+  if ($("#polGateProfile")) $("#polGateProfile").value = pol.gate_profile || "strict";
+  if ($("#polBuilderMode")) $("#polBuilderMode").value = pol.builder_mode || "hybrid";
   $("#polStopGate").value = pol.stop_before_gate ?? "G5";
   $("#polMaxSpend").value = pol.max_spend_usd ?? 20;
   $("#polFindings").value = pol.auto_decide_findings || "fix_high_med";
@@ -559,23 +613,283 @@ function renderActivity() {
     .join("") || '<div class="muted small">No AI spend recorded yet.</div>';
 
   const events = (state.workflow?.activity || []).filter((e) => {
+    if (state.activityFilter === "cobuilder") return e.kind.startsWith("cobuilder.");
     if (state.activityFilter === "agents") return ["spend.recorded", "report.filed", "dept.message", "command.sent"].includes(e.kind);
     if (state.activityFilter === "connectors") return e.kind.startsWith("conn.") || e.kind.startsWith("mcp_bridge.") || e.kind === "bridges.auto_set";
     if (state.activityFilter === "workflow") return e.kind.startsWith("workflow.") || e.kind.startsWith("gate.") || e.kind === "hq.paused";
     return true;
   });
 
-  $("#activityFeed").innerHTML = events
+  const explainableKinds = new Set([
+    "cobuilder.deliverable", "cobuilder.test_result", "cobuilder.completed",
+    "gate.approved", "hq.finished", "dept.message", "protocol.report",
+  ]);
+  const feedEl = $("#activityFeed");
+  feedEl.innerHTML = events
     .map((e) => {
       const t = (e.at || "").slice(11, 19);
+      const canExplain = e.id && explainableKinds.has(e.kind);
       return `
       <div class="ev-row">
         <span class="ev-time">${esc(t)}</span>
         <span class="ev-kind">${esc(e.kind)}</span>
         <span>${esc(e.summary)}</span>
+        ${canExplain ? `<button class="btn btn-xs btn-purple" data-explain-ev="${esc(e.id)}">Explain</button>` : `<span></span>`}
       </div>`;
     })
     .join("") || '<div class="muted small">No matching events yet.</div>';
+
+  feedEl.querySelectorAll("[data-explain-ev]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const evId = btn.dataset.explainEv;
+      if (!state.projectId || !evId) return;
+      btn.disabled = true;
+      btn.textContent = "…";
+      setMentorOpen(true);
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/mentor/explain`, {
+          method: "POST",
+          body: JSON.stringify({ event_id: evId, force: true }),
+        });
+        if (state.workflow) state.workflow.mentor = res;
+        renderMentor();
+        toast("Mentor explained event.");
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Explain";
+      }
+    });
+  });
+}
+
+// ---- Parallel Interactive Mentor Panel ----
+function setMentorOpen(open) {
+  state.mentorOpen = Boolean(open);
+  const drawer = $("#mentorDrawer");
+  const toggleBtn = $("#btnMentorToggle");
+  if (drawer) drawer.classList.toggle("collapsed", !state.mentorOpen);
+  if (toggleBtn) toggleBtn.classList.toggle("active", state.mentorOpen);
+}
+
+function deptOutlineClass(dept) {
+  const d = String(dept || "").toLowerCase();
+  if (d.includes("mech")) return "dept-mechanical";
+  if (d.includes("elec")) return "dept-electrical";
+  if (d.includes("soft")) return "dept-software";
+  if (d.includes("gate")) return "dept-gate";
+  return "dept-cobuilder";
+}
+
+function deptBadgeClass(dept) {
+  const d = String(dept || "").toLowerCase();
+  if (d.includes("mech")) return "badge-cyan";
+  if (d.includes("elec")) return "badge-amber";
+  if (d.includes("soft")) return "badge-cyan";
+  if (d.includes("gate")) return "badge-green";
+  return "badge-purple";
+}
+
+async function jumpToDeliverableFile(relPath) {
+  state.activeTab = "files";
+  $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === "files"));
+  $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-files"));
+  const dir = relPath.includes("/") ? relPath.slice(0, relPath.lastIndexOf("/")) : "";
+  await loadFiles(dir);
+  await previewFile(relPath, null);
+}
+
+async function askMentorQuestion(question, noteId = "") {
+  if (!state.projectId || !question.trim()) return;
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/mentor/ask`, {
+      method: "POST",
+      body: JSON.stringify({ question: question.trim(), note_id: noteId }),
+    });
+    if (res.mentor && state.workflow) {
+      state.workflow.mentor = res.mentor;
+      renderMentor();
+    }
+    toast("Mentor answered.");
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function renderMentor() {
+  const m = state.workflow?.mentor;
+  const feed = $("#mentorFeed");
+  if (!feed) return;
+  if (!m) {
+    $("#hdrMentorCount").textContent = "0";
+    $("#mentorPendingCnt").textContent = "0";
+    feed.innerHTML = '<div class="muted small">Select a project to inspect live Mentor explanations.</div>';
+    return;
+  }
+
+  const cfg = m.config || {};
+  const notes = m.notes || [];
+  const generalQa = m.generalQa || [];
+  $("#hdrMentorCount").textContent = String(notes.length);
+  $("#mentorPendingCnt").textContent = String(m.unexplainedCount || 0);
+
+  const autoOn = cfg.enabled !== false && cfg.auto_explain !== false;
+  const autoBtn = $("#btnMentorAuto");
+  if (autoBtn) {
+    autoBtn.textContent = autoOn ? "Auto: ON" : "Auto: OFF";
+    autoBtn.classList.toggle("off", !autoOn);
+  }
+  $$(".depth-btn").forEach((b) => b.classList.toggle("active", b.dataset.depth === (cfg.depth || "plain")));
+  $$("#mentorDeptFilters .m-filter").forEach((b) => b.classList.toggle("active", b.dataset.mdept === state.mentorDeptFilter));
+
+  const filtered = notes.filter((n) => {
+    if (state.mentorDeptFilter === "all") return true;
+    return String(n.department || "").toLowerCase() === state.mentorDeptFilter.toLowerCase();
+  });
+
+  feed.innerHTML = "";
+
+  // Show recent general Q&A at top if any exist
+  if (generalQa.length) {
+    const qaWrap = document.createElement("div");
+    qaWrap.className = "mentor-card";
+    qaWrap.innerHTML = `
+      <div class="mentor-card-head">
+        <span class="badge badge-purple">Project Q&amp;A</span>
+        <span class="muted small">${generalQa.length} exchange(s)</span>
+      </div>
+      <div class="mentor-qa-list">
+        ${generalQa.slice(-4).reverse().map((q) => `
+          <div class="qa-bubble">
+            <div class="qa-q">Q: ${esc(q.question)}</div>
+            <div class="qa-a">${esc(q.answer)}</div>
+          </div>
+        `).join("")}
+      </div>
+    `;
+    feed.appendChild(qaWrap);
+  }
+
+  if (!filtered.length) {
+    const empty = document.createElement("div");
+    empty.className = "mentor-card";
+    empty.innerHTML = `
+      <div class="mentor-headline">No Mentor notes ${state.mentorDeptFilter !== "all" ? `for ${esc(state.mentorDeptFilter)}` : "yet"}</div>
+      <p class="muted small">
+        Whenever a department finishes a task, Mentor automatically runs in parallel to explain what was done and why.
+        ${m.unexplainedCount ? `There are <strong>${m.unexplainedCount}</strong> completed task(s) ready to explain now.` : ""}
+      </p>
+      ${m.unexplainedCount ? `<div class="btn-row"><button class="btn btn-sm btn-purple" id="btnMentorEmptyExplain">Explain Recent Tasks Now</button></div>` : ""}
+    `;
+    feed.appendChild(empty);
+    empty.querySelector("#btnMentorEmptyExplain")?.addEventListener("click", () => $("#btnMentorBackfill")?.click());
+    return;
+  }
+
+  for (const n of filtered) {
+    const card = document.createElement("article");
+    card.className = `mentor-card ${deptOutlineClass(n.department)}`;
+    const t = (n.at || "").slice(11, 19);
+    const depthLabel = (n.depth || "plain").replace("_", " ");
+    card.innerHTML = `
+      <div class="mentor-card-head">
+        <div class="btn-row">
+          <span class="badge ${deptBadgeClass(n.department)}">${esc(n.department)}</span>
+          <span class="badge badge-muted">${esc(depthLabel)}</span>
+        </div>
+        <div class="btn-row">
+          <span class="ev-time">${esc(t)}</span>
+          ${n.triggerEventId ? `<button class="btn btn-xs btn-ghost" data-reexplain="${esc(n.triggerEventId)}" title="Re-explain at current depth">↻</button>` : ""}
+        </div>
+      </div>
+
+      <div class="mentor-headline">${esc(n.headline)}</div>
+
+      ${(n.whatHappened || []).length ? `
+        <ul class="mentor-bullets">
+          ${n.whatHappened.map((b) => `<li>${esc(b)}</li>`).join("")}
+        </ul>` : ""}
+
+      <div class="mentor-reason">
+        <div class="mentor-reason-label">Why · Reasoning</div>
+        <div>${esc(n.reasoning)}</div>
+      </div>
+
+      ${(n.concepts || []).length ? `
+        <div class="chip-row">
+          ${n.concepts.map((c) => `<button class="concept-chip" data-concept="${esc(c)}" title="Click to ask Mentor about this concept">${esc(c)}</button>`).join("")}
+        </div>` : ""}
+
+      ${(n.files || []).length ? `
+        <div class="chip-row">
+          ${n.files.slice(0, 6).map((f) => `<button class="file-chip" data-file="${esc(f)}" title="Open in Deliverables & Visuals">${esc(f.split("/").pop())}</button>`).join("")}
+        </div>` : ""}
+
+      ${n.watchOut ? `<div class="mentor-watch"><strong>Watch out:</strong> ${esc(n.watchOut)}</div>` : ""}
+
+      ${(n.qa || []).length ? `
+        <div class="mentor-qa-list">
+          ${n.qa.map((q) => `
+            <div class="qa-bubble">
+              <div class="qa-q">Q: ${esc(q.question)}</div>
+              <div class="qa-a">${esc(q.answer)}</div>
+            </div>
+          `).join("")}
+        </div>` : ""}
+
+      <form class="mentor-inline-ask" data-note-id="${esc(n.id)}">
+        <input class="input" placeholder="Ask Mentor about this step…" />
+        <button type="submit" class="btn btn-xs btn-purple">Ask</button>
+      </form>
+    `;
+
+    card.querySelector("[data-reexplain]")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/mentor/explain`, {
+          method: "POST",
+          body: JSON.stringify({ event_id: n.triggerEventId, force: true, depth: cfg.depth || "plain" }),
+        });
+        if (state.workflow) state.workflow.mentor = res;
+        renderMentor();
+        toast(`Re-explained at ${depthLabel} depth.`);
+      } catch (err) { toast(err.message, true); }
+      finally { btn.disabled = false; }
+    });
+
+    card.querySelectorAll("[data-concept]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        await askMentorQuestion(`Explain "${btn.dataset.concept}" and why we used it here.`, n.id);
+      });
+    });
+
+    card.querySelectorAll("[data-file]").forEach((btn) => {
+      btn.addEventListener("click", () => jumpToDeliverableFile(btn.dataset.file));
+    });
+
+    card.querySelector(".mentor-inline-ask").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const form = e.currentTarget;
+      const inp = form.querySelector("input");
+      const btn = form.querySelector("button");
+      const q = inp.value.trim();
+      if (!q) return;
+      btn.disabled = true;
+      btn.textContent = "…";
+      try {
+        await askMentorQuestion(q, n.id);
+        inp.value = "";
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Ask";
+      }
+    });
+
+    feed.appendChild(card);
+  }
 }
 
 function renderReviewTab() {
@@ -799,6 +1113,8 @@ $("#policyForm").addEventListener("submit", async (e) => {
       method: "POST",
       body: JSON.stringify({
         mode: $("#polMode").value,
+        gate_profile: $("#polGateProfile")?.value || "strict",
+        builder_mode: $("#polBuilderMode")?.value || "hybrid",
         stop_before_gate: $("#polStopGate").value,
         max_spend_usd: Number($("#polMaxSpend").value || 20),
         auto_decide_findings: $("#polFindings").value,
@@ -914,13 +1230,104 @@ $("#newProjectForm").addEventListener("submit", async (e) => {
   try {
     const created = await api("/api/projects", {
       method: "POST",
-      body: JSON.stringify({ name: $("#npName").value, aim: $("#npAim").value, scope: $("#npScope").value }),
+      body: JSON.stringify({
+        name: $("#npName").value,
+        aim: $("#npAim").value,
+        scope: $("#npScope").value,
+        gate_profile: $("#npGateProfile")?.value || "strict",
+        builder_mode: $("#npBuilderMode")?.value || "hybrid",
+      }),
     });
     $("#modalNewProject").classList.add("hidden");
     $("#npName").value = ""; $("#npAim").value = ""; $("#npScope").value = "";
     toast(`Created project ${created.id}`);
     await loadProjects(created.id);
   } catch (err) { toast(err.message, true); }
+});
+
+// Mentor Panel Controls
+$("#btnMentorToggle")?.addEventListener("click", () => setMentorOpen(!state.mentorOpen));
+$("#btnMentorClose")?.addEventListener("click", () => setMentorOpen(false));
+
+$("#btnMentorAuto")?.addEventListener("click", async () => {
+  if (!state.projectId) return;
+  const cur = state.workflow?.mentor?.config || {};
+  const nextAuto = !(cur.enabled !== false && cur.auto_explain !== false);
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/mentor/config`, {
+      method: "POST",
+      body: JSON.stringify({ enabled: nextAuto, auto_explain: nextAuto }),
+    });
+    if (res.mentor && state.workflow) state.workflow.mentor = res.mentor;
+    renderMentor();
+    toast(`Parallel Mentor auto-explain ${nextAuto ? "enabled" : "paused"}.`);
+  } catch (err) { toast(err.message, true); }
+});
+
+$$(".depth-btn").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    if (!state.projectId) return;
+    try {
+      const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/mentor/config`, {
+        method: "POST",
+        body: JSON.stringify({ depth: btn.dataset.depth }),
+      });
+      if (res.mentor && state.workflow) state.workflow.mentor = res.mentor;
+      renderMentor();
+      toast(`Mentor depth set to ${btn.textContent}.`);
+    } catch (err) { toast(err.message, true); }
+  });
+});
+
+$$("#mentorDeptFilters .m-filter").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.mentorDeptFilter = btn.dataset.mdept;
+    renderMentor();
+  });
+});
+
+$("#btnMentorBackfill")?.addEventListener("click", async () => {
+  if (!state.projectId) return;
+  const btn = $("#btnMentorBackfill");
+  btn.disabled = true;
+  toast("Mentor explaining recent completed tasks…");
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/mentor/explain`, {
+      method: "POST",
+      body: JSON.stringify({ limit: 6 }),
+    });
+    if (state.workflow) state.workflow.mentor = res;
+    renderMentor();
+    toast("Mentor updated with recent task explanations.");
+  } catch (err) { toast(err.message, true); }
+  finally { btn.disabled = false; }
+});
+
+$$(".quick-q").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const q = btn.dataset.q;
+    if (!q || !state.projectId) return;
+    btn.disabled = true;
+    try { await askMentorQuestion(q, ""); }
+    finally { btn.disabled = false; }
+  });
+});
+
+$("#mentorGeneralForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const inp = $("#mentorGeneralInput");
+  const btn = $("#btnMentorGeneralAsk");
+  const q = inp.value.trim();
+  if (!q || !state.projectId) return;
+  btn.disabled = true;
+  btn.textContent = "…";
+  try {
+    await askMentorQuestion(q, "");
+    inp.value = "";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Ask";
+  }
 });
 
 // Boot

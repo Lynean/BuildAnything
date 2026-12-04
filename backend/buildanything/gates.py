@@ -408,15 +408,18 @@ def approve(ledger: Ledger, gate: str, actor: Actor) -> None:
     now = current_gate(state)
     if gate != now:
         raise GateError(f"{stage(gate, state)} isn't the current stage. The project is at {stage(now, state) if now else 'the end'}.")
+    from . import gatereport, workflow
+
+    profile = workflow.gate_profile(ledger)
     problems = missing(gate, state, ledger)
-    if problems:
+    if problems and profile == "strict":
         raise GateError(" ".join(problems))
-    from . import gatereport
 
     # Written first: if this actor isn't allowed to approve, no report file should appear.
     ledger._authorize(actor, "gate.approved", {})
     page = gatereport.report(ledger, gate).replace("**Ready for your approval.**", f"**Approved by {actor.name}.**", 1)
-    ledger.append(actor, "gate.approved", gate=gate, findings=closed_findings(state), report=page)
+    extra = {"advisory_notes": problems, "gate_profile": profile} if problems else {"gate_profile": profile}
+    ledger.append(actor, "gate.approved", gate=gate, findings=closed_findings(state), report=page, **extra)
     folder = ledger.root / "reports"
     folder.mkdir(exist_ok=True)
     name = re.sub(r"[^A-Za-z0-9-]+", "-", stage(gate, state)).strip("-") or gate

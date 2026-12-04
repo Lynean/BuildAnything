@@ -584,7 +584,10 @@ def requests_view(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _say(ledger: Ledger, department: str, role: str, text: str, sender: str | None = None, details: str = "", internal: bool = False, questions: Sequence[Any] = ()) -> None:
     actor = Actor.human() if role == "you" else SYSTEM
     asked = protocol.clean_questions(list(questions))
-    ledger.append(actor, "dept.message", department=department, role=role, text=text, **({"from": sender} if sender else {}), **({"details": details} if details else {}), **({"internal": True} if internal else {}), **({"questions": asked} if asked and not internal else {}))
+    ev = ledger.append(actor, "dept.message", department=department, role=role, text=text, **({"from": sender} if sender else {}), **({"details": details} if details else {}), **({"internal": True} if internal else {}), **({"questions": asked} if asked and not internal else {}))
+    if not internal and role != "you" and len(text.strip()) >= 24:
+        from . import mentor
+        mentor.schedule_for_event(ledger, ev["id"])
 
 
 SCREEN_ACTION = re.compile(r"^(please\s+)?(approve|decline|reject|confirm|review|accept)\b.*\b(cad|fusion|proposals?|proposed|components?|connections?|limits?|parts?|tests?|wiring list)\b", re.I)
@@ -1305,7 +1308,35 @@ def _lead_tools(ledger: Ledger, gateway: Gateway, department: str, services: Ser
         events = ledger.events()
         return {**_own_state(ledger, department, services), "running_now": [{k: j[k] for k in ("department", "title", "status", "activity")} for j in jobs.live(ledger)["jobs"]], "answers_from_person": [{"question": r["question"], "answer": r["answer"]} for r in requests_view(events) if r.get("route") == "ask_person" and r["status"] == "answered"]}
 
-    from . import deliverables
+    from . import deliverables, files as proj_files
+
+    if department in ("Software", "Mechanical", "Simulation"):
+        async def inspect_image(path: str, question: str = "Inspect visual quality, proportions, seams, labels, and any rendering bugs.") -> dict[str, Any]:
+            """Visually inspect a rendered PNG, JPEG, or WebP image inside the project workspace so you can spot and fix visual bugs before finishing."""
+            import base64
+
+            try:
+                target = proj_files.inside(root, path)
+            except proj_files.FilesError as exc:
+                return {"error": str(exc)}
+            if not target.is_file():
+                return {"error": "That path is not a file."}
+            mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(target.suffix.lower())
+            if not mime:
+                return {"error": "inspect_image supports PNG, JPEG, and WebP files."}
+            raw = target.read_bytes()
+            if len(raw) > 6_000_000:
+                return {"error": "Image is over 6 MB."}
+            data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+            critique = await gateway.run(
+                agent="vision_inspector",
+                values={"path": path, "question": question[:600]},
+                attachments=[Photo(data_url)],
+                request_limit=2,
+            )
+            return {"path": path, "critique": str(critique)}
+
+        tools.append(inspect_image)
 
     tools += [what_depends_on, look_up_project, *deliverables.tools(ledger)]
     return tools

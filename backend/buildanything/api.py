@@ -28,6 +28,8 @@ class ProjectIn(BaseModel):
     name: str
     aim: str = ""
     scope: str = ""
+    gate_profile: str | None = None
+    builder_mode: str | None = None
 
 
 class MessageIn(BaseModel):
@@ -484,6 +486,14 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
         workspace.write_git_files(path)
         led = Ledger(path)
         led.append(Actor.human(), "project.created", name=body.name.strip(), aim=body.aim.strip(), scope=body.scope.strip())
+        from . import workflow as wf
+
+        pol_patch = {
+            **({"gate_profile": body.gate_profile} if body.gate_profile else {}),
+            **({"builder_mode": body.builder_mode} if body.builder_mode else {}),
+        }
+        if pol_patch:
+            wf.set_project_policy(led, app_ledger, pol_patch, Actor.human())
         workspace.init(path)
         workspace.commit(path, "Create project")
         kick(project_id)
@@ -1331,12 +1341,14 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
         status = eng.status_snapshot(project_id)
         pending = eng.list_pending_records(project_id)
         conns = await eng.connections_action(project_id, "list", {})
-        from . import mcp_bridges
+        from . import cobuilder, mcp_bridges, mentor
 
         return {
             **wf_data,
             "status": status,
             "pending": pending,
+            "cobuilder": cobuilder.summary(ledger(project_id)),
+            "mentor": mentor.summary(ledger(project_id)),
             "bridges": mcp_bridges.listing(app_ledger),
             "connections": conns["connections"],
             "trusts": conns["trusts"],
@@ -1355,10 +1367,48 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
     def workflow_delete_directive_route(project_id: str, directive_id: str) -> dict[str, Any]:
         return eng.workflow_action(project_id, "remove_directive", {"id": directive_id}, actor="human")
 
+    # ---- External-AI Co-Builder In-the-Loop ----
+
+    @app.get("/api/projects/{project_id}/cobuilder/context")
+    def cobuilder_context_route(project_id: str, department: str | None = None) -> dict[str, Any]:
+        return eng.cobuilder_action(project_id, "context", {"department": department}, actor="external_ai")
+
+    @app.get("/api/projects/{project_id}/cobuilder")
+    def cobuilder_summary_route(project_id: str, limit: int = 30) -> dict[str, Any]:
+        return eng.cobuilder_action(project_id, "summary", {"limit": limit}, actor="human")
+
+    @app.post("/api/projects/{project_id}/cobuilder/log")
+    def cobuilder_log_route(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        who = str(body.get("actor", "external_ai"))
+        return eng.cobuilder_action(project_id, "log", body, actor=who)
+
+    @app.post("/api/projects/{project_id}/cobuilder/verify")
+    def cobuilder_verify_route(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        who = str(body.get("actor", "external_ai"))
+        return eng.cobuilder_action(project_id, "verify", body, actor=who)
+
+    # ---- Parallel Interactive Mentor ----
+
+    @app.get("/api/projects/{project_id}/mentor")
+    async def mentor_summary_route(project_id: str, limit: int = 30) -> dict[str, Any]:
+        return await eng.mentor_action(project_id, "summary", {"limit": limit}, actor="human")
+
+    @app.post("/api/projects/{project_id}/mentor/config")
+    async def mentor_config_route(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        return await eng.mentor_action(project_id, "config", body, actor="human")
+
+    @app.post("/api/projects/{project_id}/mentor/explain")
+    async def mentor_explain_route(project_id: str, body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        return await eng.mentor_action(project_id, "explain", body or {}, actor="human")
+
+    @app.post("/api/projects/{project_id}/mentor/ask")
+    async def mentor_ask_route(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        return await eng.mentor_action(project_id, "ask", body, actor="human")
+
     @app.get("/api/projects/{project_id}/events/stream")
     async def project_events_stream(project_id: str, once: bool = False):
         from fastapi.responses import StreamingResponse
-        from . import workflow as wf
+        from . import cobuilder, mentor, workflow as wf
 
         led = ledger(project_id)
 
@@ -1376,6 +1426,8 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
                         "appEventCount": len(a_evs),
                         "status": eng.status_snapshot(project_id),
                         "policy": wf.project_policy(led, app_ledger),
+                        "cobuilder": cobuilder.summary(led),
+                        "mentor": mentor.summary(led),
                         "activity": wf.recent_activity(led, app_ledger, limit=40),
                     }
                     yield f"event: update\ndata: {json.dumps(payload, default=str)}\n\n"
@@ -1545,9 +1597,9 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
     # These are mistakes or conditions a person can fix, not faults in the app.
-    from . import capture, changes, circuits, flashing, interfaces, links, mcp_bridges, overview, software, traceability, workflow
+    from . import capture, changes, circuits, cobuilder, flashing, interfaces, links, mcp_bridges, mentor, overview, software, traceability, workflow
 
-    for problem in (engine.EngineError, interfaces.InterfaceError, links.LinkError, flashing.FlashError, capture.CaptureError, workspace.SyncError, software.SoftwareError, overview.OverviewError, circuits.CircuitError, changes.ChangeError, traceability.TraceError, designneeds.NeedsError, workflow.WorkflowError, mcp_bridges.BridgeError):
+    for problem in (engine.EngineError, interfaces.InterfaceError, links.LinkError, flashing.FlashError, capture.CaptureError, workspace.SyncError, software.SoftwareError, overview.OverviewError, circuits.CircuitError, changes.ChangeError, traceability.TraceError, designneeds.NeedsError, workflow.WorkflowError, mcp_bridges.BridgeError, cobuilder.CobuilderError, mentor.MentorError):
         app.add_exception_handler(problem, request_problem)
 
     @app.exception_handler(LedgerError)
