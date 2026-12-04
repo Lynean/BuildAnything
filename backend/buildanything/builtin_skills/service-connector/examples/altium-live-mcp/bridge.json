@@ -1,0 +1,68 @@
+{
+  "id": "altium-designer-mcp",
+  "name": "Altium Designer (Live X2.EXE MCP Bridge)",
+  "app_name": "Altium Designer",
+  "summary": "Live Altium Designer MCP bridge that executes DelphiScript (SchServer & PCBServer) directly inside your open Altium Designer (AD22-AD26+) via X2.EXE -RScriptingSystem:RunScript IPC. Generates and wires complete .SchDoc schematics and .PcbDoc board layouts live.",
+  "departments": [
+    "Electrical",
+    "Mechanical"
+  ],
+  "dependencies": [
+    "fastmcp"
+  ],
+  "operations": [
+    {
+      "name": "check_altium_environment",
+      "mcp_tool": "check_altium_environment",
+      "description": "Detect installed and live running Altium Designer X2.EXE path, PID, and version.",
+      "writes": false
+    },
+    {
+      "name": "ping_altium",
+      "mcp_tool": "ping_altium",
+      "description": "Run a live roundtrip ping inside your open Altium Designer window and return active document info.",
+      "writes": false
+    },
+    {
+      "name": "run_altium_script",
+      "mcp_tool": "run_altium_script",
+      "description": "Execute DelphiScript code or a .PrjScr/.PrjPcb procedure live inside Altium Designer.",
+      "writes": true
+    },
+    {
+      "name": "create_schematic_from_spec",
+      "mcp_tool": "create_schematic_from_spec",
+      "description": "Create, auto-wire, label, and save a complete Altium .SchDoc schematic live inside Altium Designer.",
+      "writes": true
+    },
+    {
+      "name": "build_pcb_from_spec",
+      "mcp_tool": "build_pcb_from_spec",
+      "description": "Create and save a .PcbDoc with board outline, keepout, mounting holes, and Fusion-aligned zones live inside Altium Designer.",
+      "writes": true
+    },
+    {
+      "name": "inspect_altium_files",
+      "mcp_tool": "inspect_altium_files",
+      "description": "Inspect workspace entries without modifying files.",
+      "writes": false
+    },
+    {
+      "name": "export_altium_package",
+      "mcp_tool": "export_altium_package",
+      "description": "Write explicit UTF-8 package files into the authorized workspace.",
+      "writes": true
+    }
+  ],
+  "check": "check_altium_environment",
+  "setup": [
+    "Keep Altium Designer open (auto-detects C:\\Program Files\\Altium\\AD*\\X2.EXE or ALTIUM_X2_PATH).",
+    "Uses Altium's built-in -RScriptingSystem:RunScript single-instance IPC with structured JSON-over-file responses.",
+    "Supports live SchServer schematic creation/wiring and PCBServer board generation."
+  ],
+  "auth_fields": [],
+  "sources": [
+    "https://www.altium.com/documentation/altium-designer/scripting/writing-scripts"
+  ],
+  "server_path": "C:\\Leisure\\BuildAnything\\projects\\_app\\mcp_bridges\\altium-designer-mcp\\server.py"
+}

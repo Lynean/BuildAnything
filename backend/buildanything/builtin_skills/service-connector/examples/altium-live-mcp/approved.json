@@ -1,0 +1,131 @@
+{
+ "id": "altium-designer-mcp",
+ "name": "Altium Designer (Live X2.EXE MCP Bridge)",
+ "summary": "Live Altium Designer MCP bridge that executes DelphiScript (SchServer & PCBServer) directly inside your open Altium Designer via X2.EXE -RScriptingSystem:RunScript IPC. Generates and wires complete .SchDoc schematics and .PcbDoc board layouts live.",
+ "kind": "mcp",
+ "base_url": "",
+ "mcp_target": "\"C:\\Leisure\\BuildAnything\\backend\\.venv\\Scripts\\python.exe\" \"C:\\Leisure\\BuildAnything\\projects\\_app\\mcp_bridges\\altium-designer-mcp\\server.py\"",
+ "fields": [],
+ "auth": {
+  "type": "none",
+  "field": "",
+  "header_name": "Authorization",
+  "query_name": "",
+  "oauth": null
+ },
+ "setup": [
+  "Keep Altium Designer open (auto-detects C:\\Program Files\\Altium\\AD*\\X2.EXE or ALTIUM_X2_PATH).",
+  "Uses Altium's built-in -RScriptingSystem:RunScript single-instance IPC with structured JSON-over-file responses.",
+  "Supports live SchServer schematic creation/wiring and PCBServer board generation."
+ ],
+ "departments": [
+  "Electrical",
+  "Mechanical"
+ ],
+ "operations": [
+  {
+   "name": "check_altium_environment",
+   "description": "Detect installed and live running Altium Designer X2.EXE path, PID, and version.",
+   "writes": false,
+   "method": "MCP",
+   "path": "",
+   "query": {},
+   "body": null,
+   "params": [],
+   "mcp_tool": "check_altium_environment"
+  },
+  {
+   "name": "ping_altium",
+   "description": "Run a live roundtrip ping inside your open Altium Designer window and return active document info.",
+   "writes": false,
+   "method": "MCP",
+   "path": "",
+   "query": {},
+   "body": null,
+   "params": [
+    {"name": "timeout_s", "type": "number", "description": "Timeout in seconds.", "required": false}
+   ],
+   "mcp_tool": "ping_altium"
+  },
+  {
+   "name": "run_altium_script",
+   "description": "Execute DelphiScript code or a .PrjScr/.PrjPcb procedure live inside Altium Designer.",
+   "writes": true,
+   "method": "MCP",
+   "path": "",
+   "query": {},
+   "body": null,
+   "params": [
+    {"name": "delphi_code", "type": "string", "description": "Raw DelphiScript source code.", "required": false},
+    {"name": "procedure_name", "type": "string", "description": "Entry procedure name.", "required": false},
+    {"name": "project_path", "type": "string", "description": "Path to .PrjScr or .PrjPcb.", "required": false},
+    {"name": "unit_and_proc", "type": "string", "description": "Unit.pas>ProcName.", "required": false},
+    {"name": "timeout_s", "type": "number", "description": "Timeout in seconds.", "required": false}
+   ],
+   "mcp_tool": "run_altium_script"
+  },
+  {
+   "name": "create_schematic_from_spec",
+   "description": "Create, auto-wire, label, and save a complete Altium .SchDoc schematic live inside Altium Designer.",
+   "writes": true,
+   "method": "MCP",
+   "path": "",
+   "query": {},
+   "body": null,
+   "params": [
+    {"name": "output_sch_path", "type": "string", "description": "Destination .SchDoc path.", "required": true},
+    {"name": "spec", "type": "object", "description": "Structured schematic specification (or JSON string).", "required": true},
+    {"name": "save_script_copy", "type": "string", "description": "Optional path to save generated DelphiScript.", "required": false},
+    {"name": "timeout_s", "type": "number", "description": "Timeout in seconds.", "required": false}
+   ],
+   "mcp_tool": "create_schematic_from_spec"
+  },
+  {
+   "name": "build_pcb_from_spec",
+   "description": "Create and save a .PcbDoc with board outline, keepout, mounting holes, and Fusion-aligned zones live inside Altium Designer.",
+   "writes": true,
+   "method": "MCP",
+   "path": "",
+   "query": {},
+   "body": null,
+   "params": [
+    {"name": "output_pcb_path", "type": "string", "description": "Destination .PcbDoc path.", "required": true},
+    {"name": "spec", "type": "object", "description": "Structured PCB specification (or JSON string).", "required": true},
+    {"name": "save_script_copy", "type": "string", "description": "Optional path to save generated DelphiScript.", "required": false},
+    {"name": "timeout_s", "type": "number", "description": "Timeout in seconds.", "required": false}
+   ],
+   "mcp_tool": "build_pcb_from_spec"
+  },
+  {
+   "name": "inspect_altium_files",
+   "description": "Inspect workspace entries without modifying files.",
+   "writes": false,
+   "method": "MCP",
+   "path": "",
+   "query": {},
+   "body": null,
+   "params": [
+    {"name": "relative_path", "type": "string", "description": "Relative directory path.", "required": false}
+   ],
+   "mcp_tool": "inspect_altium_files"
+  },
+  {
+   "name": "export_altium_package",
+   "description": "Write explicit UTF-8 package files into the authorized workspace.",
+   "writes": true,
+   "method": "MCP",
+   "path": "",
+   "query": {},
+   "body": null,
+   "params": [
+    {"name": "relative_output", "type": "string", "description": "Relative output path.", "required": true},
+    {"name": "content", "type": "string", "description": "UTF-8 file content.", "required": true}
+   ],
+   "mcp_tool": "export_altium_package"
+  }
+ ],
+ "check": "check_altium_environment",
+ "sources": [
+  "https://www.altium.com/documentation/altium-designer/scripting/writing-scripts"
+ ]
+}

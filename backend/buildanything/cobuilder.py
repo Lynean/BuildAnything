@@ -123,17 +123,37 @@ def context(
             lines.append(f"- [{tag}{lock}] ({d['target']} / {d['stage']}) {d['title']}: {d['instruction']}")
         formatted_dirs = "\n".join(lines)
 
-    connected_tools = [
-        {"id": c["id"], "name": c["name"], "operations": [o["name"] for o in c.get("operations", [])]}
-        for c in cloud_store.listing()
-        if c.get("state") == "connected"
-    ]
-    cur_gate = gates.current_gate(state)
+    proj_meta = getattr(state, "project", None) or getattr(state, "meta", None) or {}
+    project_trusts = {
+        (t["connection"], t["operation"])
+        for t in cloud_store.trusts()
+        if t.get("project") == ledger.root.name
+    }
+    connected_tools = []
+    for c in cloud_store.listing():
+        if c.get("state") != "connected":
+            continue
+        m_dict = c.get("approved") or c.get("proposed") or {}
+        ops = []
+        for o in m_dict.get("operations", []):
+            ops.append({
+                "name": o["name"],
+                "writes": bool(o.get("writes")),
+                "trusted": (c["id"], o["name"]) in project_trusts,
+            })
+        connected_tools.append({
+            "id": c["id"],
+            "name": m_dict.get("name", c["id"]),
+            "departments": list(m_dict.get("departments", [])),
+            "operations": ops,
+        })
+    from . import mentor
+
     return {
         "projectId": ledger.root.name,
-        "name": state.meta.get("name", ""),
-        "aim": state.meta.get("aim", ""),
-        "scope": state.meta.get("scope", ""),
+        "name": proj_meta.get("name", ""),
+        "aim": proj_meta.get("aim", ""),
+        "scope": proj_meta.get("scope", ""),
         "rootPath": str(ledger.root.resolve()),
         "team": shape.team(state),
         "currentGate": cur_gate,
@@ -144,6 +164,7 @@ def context(
         "directives": dirs,
         "directivesText": formatted_dirs,
         "cobuilder": summary(ledger, limit=15),
+        "mentorConfig": mentor.config(ledger),
         "connectedTools": connected_tools,
         "nextAction": hq.next_action(ledger),
     }

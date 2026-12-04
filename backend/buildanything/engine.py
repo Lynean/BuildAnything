@@ -1364,7 +1364,7 @@ class BuildAnythingEngine:
                 reqs = [r for r in reqs if r.get("status") == "waiting"]
             return {"requests": reqs}
         if action == "call":
-            conn_id = str(p.get("connection", "")).strip()
+            conn_id = str(p.get("connection") or p.get("connection_id") or p.get("service") or p.get("id") or "").strip()
             op = str(p.get("operation", "")).strip()
             call_params = dict(p.get("params") or {})
             allow_writes = bool(p.get("allow_writes", False))
@@ -1396,7 +1396,7 @@ class BuildAnythingEngine:
                     self.cloud_store.set_trust(req["id"], req["operation"], req["project"], req["department"], True, who)
             return {"request_id": req_id, "approved": approve, "result": result}
         if action == "set_trust":
-            conn_id = str(p.get("connection", "")).strip()
+            conn_id = str(p.get("connection") or p.get("connection_id") or p.get("service") or p.get("id") or "").strip()
             op = str(p.get("operation", "")).strip()
             dept = str(p.get("department", "")).strip()
             if not (conn_id and op and dept and project_id):
@@ -1404,7 +1404,7 @@ class BuildAnythingEngine:
             self.cloud_store.set_trust(conn_id, op, project_id, dept, bool(p.get("on", True)), who)
             return {"ok": True, "trusts": self.cloud_store.trusts()}
         if action in ("approve_connection", "reject_connection"):
-            conn_id = str(p.get("connection", "")).strip()
+            conn_id = str(p.get("connection") or p.get("connection_id") or p.get("service") or p.get("id") or "").strip()
             approve = action == "approve_connection"
             if not conn_id:
                 raise EngineError("connection is required.")
