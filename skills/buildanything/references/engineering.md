@@ -16,6 +16,8 @@ Track units, coordinate frame, mounting interfaces, clearances, tolerances, mate
 
 For Fusion MCP: `run_script` uses `read_only` in snake_case. Never call `adsk.doEvents()` inside bridge scripts; it can hang the handler. Include `def run(context): pass` when required by its wrapper. Save exports under the project, normally `mechanics/cad/`.
 
+For headless 3D CAD with Sculta (`sculta-3d`, zero GPU, millisecond exports): author parametric `.sculta` scripts and verify them with `python <skill>/scripts/cad_check.py part.sculta --unit mm --out part.stl --render preview.png --draw blueprint.svg --expect-size WxDxH --max-components 1`. It enforces watertight manifold geometry, checks bounding-box dimensions and volumes, and exits 2 ("Not checked") if `sculta` is missing. Visually inspect the rendered PNG and SVG blueprint before claiming fit.
+
 ## Electrical and PCB
 
 Confirm exact part variants and official datasheet limits, including operating conditions, voltage domains, current, pin roles, startup states, pull-ups, decoupling, protections, and connector polarity. Do not infer pin compatibility from a matching connector shape or board family. Check peak and continuous power, startup/inrush, thermal limits, and actuator/battery behavior where relevant.
