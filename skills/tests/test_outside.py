@@ -87,6 +87,9 @@ class Sessions(unittest.TestCase):
         if cmd[1] == "exec":
             Path(cmd[cmd.index("-o") + 1]).write_text("1. A fault", encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, '{"type":"thread.started","thread_id":"11111111-2222-3333-4444-555555555555"}\n', "")
+        if cmd[0] == "claude" and cmd[1] == "-p":
+            said = {"session_id": "cccccccc-dddd-eeee-ffff-000000000000", "is_error": self.agy_status != "SUCCESS", "result": "1. Claude fault"}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(said), "")
         if cmd[1] == "-p":
             resp = '[{"title":"Edge","steps":"do x","expected":"y","request_point":1,"certain":true}]' if self.agy_status == "CASES" else "## C01 A case"
             st = "SUCCESS" if self.agy_status in ("SUCCESS", "CASES") else self.agy_status
@@ -145,6 +148,22 @@ class Sessions(unittest.TestCase):
             self.assertEqual(self.mod.cases(ns), 0)
             self.assertTrue(out_json.exists())
             self.assertIn("## C01 Edge", out_json.read_text(encoding="utf-8"))
+
+    def test_claude_runs_read_only_without_persisting_session(self):
+        self.assertEqual(self.mod.ask("claude:sonnet", "prompt", [], self.out), 0)
+        self.assertEqual(self.out.read_text(encoding="utf-8"), "1. Claude fault")
+        self.assertEqual(len(self.calls), 1)
+        cmd = self.calls[0]
+        self.assertIn("--no-session-persistence", cmd)
+        self.assertIn("plan", cmd)
+        self.assertIn("Read,Glob,Grep", cmd)
+        self.assertIn("sonnet", cmd)
+
+    def test_claude_is_error_fails_and_keeps_old_output(self):
+        self.out.write_text("old", encoding="utf-8")
+        self.agy_status = "ERROR"
+        self.assertEqual(self.mod.ask("claude:sonnet", "prompt", [], self.out), 1)
+        self.assertEqual(self.out.read_text(encoding="utf-8"), "old")
 
 
 if __name__ == "__main__":

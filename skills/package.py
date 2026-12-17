@@ -3,7 +3,7 @@
 The engine is copied from backend/buildanything each time, so there is only one version to maintain. The web app, the MCP
 server and their libraries are left out. Installing replaces only files an earlier install wrote.
 
-    python skills/package.py --install              # Claude Code and Codex on this computer
+    python skills/package.py --install              # Claude Code, Codex and Antigravity on this computer
     python skills/package.py --zip buildanything-skill.zip
 """
 import argparse
@@ -53,13 +53,13 @@ def install(target: Path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--install", action="store_true", help="Install for Claude Code and Codex on this computer")
+    parser.add_argument("--install", action="store_true", help="Install for Claude Code, Codex and Antigravity on this computer")
     parser.add_argument("--zip", type=Path, help="Write a zip to share; unzip it into a skills folder")
     args = parser.parse_args()
     if not args.install and not args.zip:
         parser.error("choose --install, --zip, or both")
     if args.install:
-        for host in (".claude", ".codex"):
+        for host in (".claude", ".codex", ".agents"):
             target = Path.home() / host / "skills" / "buildanything"
             print(f"Installed {install(target)} files to {target}")
     if args.zip:

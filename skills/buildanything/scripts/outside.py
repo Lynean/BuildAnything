@@ -12,8 +12,8 @@ decides, and the builder settles each point) or getting permission to send files
     python outside.py review  --request REQUEST.md --files page.html more.py ... [--out REVIEW.md]
     python outside.py covered --cases CASES.md [--plan PLAN.md] --tests test_a.py ... -- <test command, verbose>
 
-Choose other models with BUILDANYTHING_TESTER / BUILDANYTHING_NITPICKER, for example "agy:gemini-4-hydrogen-high" or
-"codex:gpt-6.1-terra". BUILDANYTHING_KEEP_SESSIONS=1 keeps the experts' sessions. Exit codes: 0 done, 1 not covered or the expert failed, 2 not checked (tool missing).
+Choose other models with BUILDANYTHING_TESTER / BUILDANYTHING_NITPICKER, for example "agy:gemini-4-hydrogen-high",
+"codex:gpt-6.1-terra", or "claude:sonnet". BUILDANYTHING_KEEP_SESSIONS=1 keeps the experts' sessions. Exit codes: 0 done, 1 not covered or the expert failed, 2 not checked (tool missing).
 """
 import argparse
 import json
@@ -89,6 +89,12 @@ def ask(who, prompt, files, out):
             shutil.copy2(src, Path(tmp) / dst_name)
         if tool == "codex":
             cmd = [tool, "exec", "--json", "-m", model, "-s", "read-only", "--skip-git-repo-check", "-C", tmp, "-o", str(staged), prompt]
+        elif tool == "claude":
+            cmd = [tool, "-p", prompt, "--permission-mode", "plan", "--output-format", "json", "--tools", "Read,Glob,Grep"]
+            if model:
+                cmd.extend(["--model", model])
+            if os.environ.get("BUILDANYTHING_KEEP_SESSIONS") != "1":
+                cmd.append("--no-session-persistence")
         else:
             cmd = [tool, "-p", prompt, "--model", model, "--mode", "plan", "--sandbox", "--add-dir", tmp, "--output-format", "json"]
         try:
@@ -100,6 +106,14 @@ def ask(who, prompt, files, out):
         if tool == "codex":
             found = re.search(r'"thread_id"\s*:\s*"([0-9a-fA-F-]{36})"', done.stdout)
             session = found and found.group(1)
+        elif tool == "claude":
+            try:
+                said = json.loads(done.stdout[done.stdout.index("{"):])
+                session = said.get("session_id")
+                if done.returncode == 0 and not said.get("is_error"):
+                    staged.write_text(said.get("result", ""), encoding="utf-8")
+            except ValueError:
+                pass
         else:
             try:
                 said = json.loads(done.stdout[done.stdout.index("{"):])
@@ -113,7 +127,8 @@ def ask(who, prompt, files, out):
             print(f"The expert ({who}) failed" + (f"; its session {session} was kept" if session else "") + f": {(done.stderr or done.stdout)[-600:]}", file=sys.stderr)
             return 1
         Path(out).write_text(answer_text, encoding="utf-8")
-    forget(tool, session)
+    if tool != "claude":
+        forget(tool, session)
     return 0
 
 
