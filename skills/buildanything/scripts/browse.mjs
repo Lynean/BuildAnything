@@ -28,11 +28,15 @@ if (!browser) stop('Not checked: no Edge, Chrome or Chromium found. Set BROWSE_W
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'browse-'));
 const child = spawn(browser, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', 'about:blank'], { stdio: 'ignore' });
+let finishing = false;
 async function finish(code) {
-  child.kill();
+  if (finishing) return;
+  finishing = true;
+  try { child.kill(); } catch {}
   for (let i = 0; i < 10; i++) { await sleep(200); try { fs.rmSync(profile, { recursive: true, force: true }); break; } catch { /* the browser still holds it */ } }
   process.exit(code);
 }
+child.on('error', (err) => { console.error(`Not checked: could not start browser (${err.message}).`); finish(2); });
 setTimeout(() => { console.error('Stopped: it took longer than 90 seconds.'); finish(1); }, 90000);
 
 let port;
@@ -76,7 +80,11 @@ const HELPERS = `
   };
   const fill = async (where, value) => {
     const e = [...document.querySelectorAll(where)].find(shown); if (!e) throw Error('No visible field ' + where);
-    if (e.type === 'checkbox' || e.type === 'radio') { if (e.checked !== !!value) e.click(); } else {
+    if (e.disabled) throw Error(where + ' is switched off.');
+    if (e.type === 'checkbox' || e.type === 'radio') {
+      if (e.checked !== !!value) e.click();
+      if (e.checked !== !!value) throw Error(where + ' did not change.');
+    } else {
       e.value = value; if (e.value !== String(value)) throw Error(where + ' does not accept "' + value + '".');
       e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); }
     await wait(30);
@@ -96,10 +104,13 @@ try {
   const [width, height] = size.split('x').map(Number);
   await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 800 });
   await open('Page.navigate', { url: isWeb ? page : pathToFileURL(path.resolve(page)).href });
+  const checkWide = async () => {
+    const wide = await run('return document.documentElement.scrollWidth;');
+    if (wide > width + 1) problems.push(`The page is ${wide} wide on a ${width} wide screen, so it scrolls sideways.`);
+  };
+  await checkWide();
   const steps = stepsFile ? fs.readFileSync(stepsFile, 'utf8').split(/^[ \t]*\/\/ reopen[ \t]*\r?$/m) : [];
-  for (const [i, code] of steps.entries()) { if (i) await open('Page.reload'); await run(code); parts++; }
-  const wide = await run('return document.documentElement.scrollWidth;');
-  if (wide > width + 1) problems.push(`The page is ${wide} wide on a ${width} wide screen, so it scrolls sideways.`);
+  for (const [i, code] of steps.entries()) { if (i) { await open('Page.reload'); await checkWide(); } await run(code); parts++; await checkWide(); }
 } catch (err) { problems.push(`${stepsFile ? `Part ${parts + 1} of the steps: ` : ''}${err.message}`); }
 if (shot && session) { const r = await send('Page.captureScreenshot', { format: 'png' }); if (r.data) fs.writeFileSync(shot, Buffer.from(r.data, 'base64')); }
 const listed = [...new Set(problems)].map((p) => { const times = problems.filter((x) => x === p).length; return times > 1 ? `${p} (${times} times)` : p; });

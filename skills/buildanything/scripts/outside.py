@@ -70,10 +70,25 @@ def ask(who, prompt, files, out):
               + ", ".join(str(f) for f in files), file=sys.stderr)
         return 2
     with tempfile.TemporaryDirectory() as tmp:
-        for f in files:
-            shutil.copy2(f, Path(tmp) / Path(f).name)
+        staged = Path(tmp) / "__answer__.txt"
+        used_names: set[str] = set()
+        for idx, f in enumerate(files):
+            src = Path(f)
+            if idx == 0:
+                dst_name = "REQUEST.md"
+            else:
+                dst_name = src.name
+                if dst_name in used_names:
+                    parent_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", src.parent.name or str(idx))
+                    dst_name = f"{parent_tag}__{src.name}"
+                n_dup = 2
+                while dst_name in used_names:
+                    dst_name = f"{n_dup}__{src.name}"
+                    n_dup += 1
+            used_names.add(dst_name)
+            shutil.copy2(src, Path(tmp) / dst_name)
         if tool == "codex":
-            cmd = [tool, "exec", "--json", "-m", model, "-s", "read-only", "--skip-git-repo-check", "-C", tmp, "-o", str(Path(out).resolve()), prompt]
+            cmd = [tool, "exec", "--json", "-m", model, "-s", "read-only", "--skip-git-repo-check", "-C", tmp, "-o", str(staged), prompt]
         else:
             cmd = [tool, "-p", prompt, "--model", model, "--mode", "plan", "--sandbox", "--add-dir", tmp, "--output-format", "json"]
         try:
@@ -81,21 +96,23 @@ def ask(who, prompt, files, out):
         except subprocess.TimeoutExpired:
             print(f"The expert ({who}) did not answer within 20 minutes.", file=sys.stderr)
             return 1
-    session = None
-    if tool == "codex":
-        found = re.search(r'"thread_id"\s*:\s*"([0-9a-fA-F-]{36})"', done.stdout)
-        session = found and found.group(1)
-    else:
-        try:
-            said = json.loads(done.stdout[done.stdout.index("{"):])
-            session = said.get("conversation_id")
-            if done.returncode == 0 and said.get("status") == "SUCCESS":
-                Path(out).write_text(said.get("response", ""), encoding="utf-8")
-        except ValueError:
-            pass
-    if done.returncode or not Path(out).exists() or not Path(out).read_text(encoding="utf-8").strip():
-        print(f"The expert ({who}) failed" + (f"; its session {session} was kept" if session else "") + f": {(done.stderr or done.stdout)[-600:]}", file=sys.stderr)
-        return 1
+        session = None
+        if tool == "codex":
+            found = re.search(r'"thread_id"\s*:\s*"([0-9a-fA-F-]{36})"', done.stdout)
+            session = found and found.group(1)
+        else:
+            try:
+                said = json.loads(done.stdout[done.stdout.index("{"):])
+                session = said.get("conversation_id")
+                if done.returncode == 0 and said.get("status") == "SUCCESS":
+                    staged.write_text(said.get("response", ""), encoding="utf-8")
+            except ValueError:
+                pass
+        answer_text = staged.read_text(encoding="utf-8") if staged.exists() else ""
+        if done.returncode or not answer_text.strip():
+            print(f"The expert ({who}) failed" + (f"; its session {session} was kept" if session else "") + f": {(done.stderr or done.stdout)[-600:]}", file=sys.stderr)
+            return 1
+        Path(out).write_text(answer_text, encoding="utf-8")
     forget(tool, session)
     return 0
 
@@ -114,7 +131,7 @@ def forget(tool, session):
 
 
 def cases(args):
-    raw = Path(args.out).with_suffix(".json")
+    raw = Path(args.out).with_name(Path(args.out).name + ".raw.json")
     code = ask(TESTER, CASES, [args.request], raw)
     if code:
         return code

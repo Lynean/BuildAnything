@@ -69,7 +69,7 @@ class Sessions(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("outside_under_test", SCRIPT)
         self.mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.mod)
-        self.calls, self.fail = [], False
+        self.calls, self.fail, self.agy_status, self.seen_files = [], False, "SUCCESS", []
         from unittest import mock
         for name, value in (("shutil.which", lambda tool: "C:/fake/" + tool), ("subprocess.run", self.fake)):
             patcher = mock.patch(name, value)  # shared modules: undone after each test so other tests run for real
@@ -78,15 +78,19 @@ class Sessions(unittest.TestCase):
         self.out = Path(tempfile.mkdtemp(), "ANSWER.md")
         os.environ.pop("BUILDANYTHING_KEEP_SESSIONS", None)
 
-    def fake(self, cmd, **_):
+    def fake(self, cmd, **kw):
         self.calls.append(cmd)
+        if kw.get("cwd") and ("exec" in cmd or "-p" in cmd):
+            self.seen_files = sorted(p.name for p in Path(kw["cwd"]).iterdir() if p.name != "__answer__.txt")
         if self.fail and ("exec" in cmd or "-p" in cmd):
             return subprocess.CompletedProcess(cmd, 1, "", "quota reached")
         if cmd[1] == "exec":
             Path(cmd[cmd.index("-o") + 1]).write_text("1. A fault", encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, '{"type":"thread.started","thread_id":"11111111-2222-3333-4444-555555555555"}\n', "")
         if cmd[1] == "-p":
-            said = {"conversation_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "status": "SUCCESS", "response": "## C01 A case"}
+            resp = '[{"title":"Edge","steps":"do x","expected":"y","request_point":1,"certain":true}]' if self.agy_status == "CASES" else "## C01 A case"
+            st = "SUCCESS" if self.agy_status in ("SUCCESS", "CASES") else self.agy_status
+            said = {"conversation_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "status": st, "response": resp}
             return subprocess.CompletedProcess(cmd, 0, json.dumps(said), "")
         return subprocess.CompletedProcess(cmd, 0, "Deleted", "")
 
@@ -112,6 +116,35 @@ class Sessions(unittest.TestCase):
         finally:
             os.environ.pop("BUILDANYTHING_KEEP_SESSIONS")
         self.assertEqual(len(self.calls), 1)
+
+    def test_stale_output_file_does_not_mask_non_success_agy_status(self):
+        self.out.write_text("old answer from earlier run", encoding="utf-8")
+        self.agy_status = "ERROR"
+        self.assertEqual(self.mod.ask("agy:m", "prompt", [], self.out), 1)
+        self.assertEqual(len(self.calls), 1)  # session kept, not deleted
+        self.assertEqual(self.out.read_text(encoding="utf-8"), "old answer from earlier run")
+
+    def test_request_named_REQUEST_md_and_duplicate_filenames_preserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            req = root / "spec.md"
+            req.write_text("request", encoding="utf-8")
+            (root / "a").mkdir(); (root / "b").mkdir()
+            f1 = root / "a" / "notes.md"; f1.write_text("first", encoding="utf-8")
+            f2 = root / "b" / "notes.md"; f2.write_text("second", encoding="utf-8")
+            self.assertEqual(self.mod.ask("codex:m", "prompt", [req, f1, f2], self.out), 0)
+            self.assertIn("REQUEST.md", self.seen_files)
+            self.assertEqual(len(self.seen_files), 3)
+
+    def test_cases_out_json_does_not_delete_itself(self):
+        with tempfile.TemporaryDirectory() as td:
+            req = Path(td) / "spec.md"; req.write_text("req", encoding="utf-8")
+            out_json = Path(td) / "CASES.json"
+            self.agy_status = "CASES"
+            ns = type("Args", (), {"request": str(req), "out": str(out_json)})()
+            self.assertEqual(self.mod.cases(ns), 0)
+            self.assertTrue(out_json.exists())
+            self.assertIn("## C01 Edge", out_json.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

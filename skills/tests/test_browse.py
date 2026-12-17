@@ -32,7 +32,9 @@ class Browse(unittest.TestCase):
             self.skipTest("Node is not installed")
 
     def test_steps_are_used_and_data_survives_reopening(self):
-        code, said = self.run_on(steps='await fill("#n", "Emma"); await click("Save"); see("hello EMMA");\n// reopen\nsee("Hello Emma"); gone("nobody");')
+        code, said = self.run_on(
+            steps='await fill("#n", "Emma"); await click("Save"); see("hello EMMA");\n// reopen\nif (document.querySelector("#n").value !== "") throw Error("reopen did not reload");\nsee("Hello Emma"); gone("nobody");'
+        )
         self.assertEqual(code, 0, said)
         self.assertIn("every step worked", said)
 
@@ -44,6 +46,8 @@ class Browse(unittest.TestCase):
             ({"steps": 'see("Goodbye");'}, "Expected to see"),
             ({"steps": 'await click("Delete");'}, "Nothing to click"),
             ({"extra": "<div style='position:fixed;inset:0'></div>", "steps": 'await click("Save");'}, "covered"),
+            ({"extra": "<input id=agree type=checkbox disabled>", "steps": 'await fill("#agree", true);'}, "switched off"),
+            ({"extra": "<div id=w style='width:900px'>wide</div><button onclick='w.remove()'>Shrink</button>", "steps": 'await click("Shrink");'}, "sideways"),
         ]:
             with self.subTest(expected):
                 code, said = self.run_on(**given)
