@@ -2,7 +2,8 @@
 
 Owns: copying only the named files into an empty folder, running the tester (Gemini through Antigravity's `agy`) or the
 nitpicker (Terra through Codex) there read-only, and writing their answer to a file. Enforces: nothing else from the
-computer is sent; a missing tool is reported as "Not checked", never as a clean result; `covered` fails while a case has
+computer is sent; each expert works in a session of its own, which is deleted once its answer is saved (kept when it
+failed, so the failure can be looked into); a missing tool is reported as "Not checked", never as a clean result; `covered` fails while a case has
 neither a passing test with its id nor a written reason. Non-goals: judging whether an expert is right (the request
 decides, and the builder settles each point) or getting permission to send files out (ask the person first).
 
@@ -12,7 +13,7 @@ decides, and the builder settles each point) or getting permission to send files
     python outside.py covered --cases CASES.md [--plan PLAN.md] --tests test_a.py ... -- <test command, verbose>
 
 Choose other models with BUILDANYTHING_TESTER / BUILDANYTHING_NITPICKER, for example "agy:gemini-4-hydrogen-high" or
-"codex:gpt-6.1-terra". Exit codes: 0 done, 1 not covered or the expert failed, 2 not checked (tool missing).
+"codex:gpt-6.1-terra". BUILDANYTHING_KEEP_SESSIONS=1 keeps the experts' sessions. Exit codes: 0 done, 1 not covered or the expert failed, 2 not checked (tool missing).
 """
 import argparse
 import json
@@ -72,20 +73,44 @@ def ask(who, prompt, files, out):
         for f in files:
             shutil.copy2(f, Path(tmp) / Path(f).name)
         if tool == "codex":
-            cmd = [tool, "exec", "-m", model, "-s", "read-only", "--skip-git-repo-check", "-C", tmp, "-o", str(Path(out).resolve()), prompt]
+            cmd = [tool, "exec", "--json", "-m", model, "-s", "read-only", "--skip-git-repo-check", "-C", tmp, "-o", str(Path(out).resolve()), prompt]
         else:
-            cmd = [tool, "-p", prompt, "--model", model, "--mode", "plan", "--sandbox", "--add-dir", tmp]
+            cmd = [tool, "-p", prompt, "--model", model, "--mode", "plan", "--sandbox", "--add-dir", tmp, "--output-format", "json"]
         try:
             done = subprocess.run(cmd, cwd=tmp, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1200)
         except subprocess.TimeoutExpired:
             print(f"The expert ({who}) did not answer within 20 minutes.", file=sys.stderr)
             return 1
-    if tool != "codex" and done.returncode == 0:
-        Path(out).write_text(done.stdout, encoding="utf-8")
+    session = None
+    if tool == "codex":
+        found = re.search(r'"thread_id"\s*:\s*"([0-9a-fA-F-]{36})"', done.stdout)
+        session = found and found.group(1)
+    else:
+        try:
+            said = json.loads(done.stdout[done.stdout.index("{"):])
+            session = said.get("conversation_id")
+            if done.returncode == 0 and said.get("status") == "SUCCESS":
+                Path(out).write_text(said.get("response", ""), encoding="utf-8")
+        except ValueError:
+            pass
     if done.returncode or not Path(out).exists() or not Path(out).read_text(encoding="utf-8").strip():
-        print(f"The expert ({who}) failed: {(done.stderr or done.stdout)[-600:]}", file=sys.stderr)
+        print(f"The expert ({who}) failed" + (f"; its session {session} was kept" if session else "") + f": {(done.stderr or done.stdout)[-600:]}", file=sys.stderr)
         return 1
+    forget(tool, session)
     return 0
+
+
+def forget(tool, session):
+    """Deletes the expert's saved session once its answer is safely in a file."""
+    if not session or os.environ.get("BUILDANYTHING_KEEP_SESSIONS") == "1":
+        return
+    cmd = [tool, "delete", "--force", session] if tool == "codex" else [tool, "conversations", "clean", "--yes", session]
+    try:
+        gone = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    except subprocess.TimeoutExpired:
+        gone = None
+    if gone is None or gone.returncode:
+        print(f"Note: the expert's session {session} could not be deleted; delete it with: {' '.join(cmd)}", file=sys.stderr)
 
 
 def cases(args):

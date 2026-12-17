@@ -1,4 +1,7 @@
-"""Checks the outside-expert script without calling any expert: coverage of cases, and what happens when a tool is missing."""
+"""Checks the outside-expert script without calling any expert: coverage of cases, a missing tool, and that each
+expert's saved session is deleted once its answer is safe (and kept when it failed)."""
+import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -56,6 +59,59 @@ class Outside(unittest.TestCase):
         self.assertIn("Not checked", said)
         self.assertTrue(Path(tmp, "REVIEW.brief.txt").exists())
         self.assertFalse(Path(tmp, "REVIEW.md").exists())
+
+
+
+class Sessions(unittest.TestCase):
+    """Stands in for codex and agy and records what the script asks them to do."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("outside_under_test", SCRIPT)
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.calls, self.fail = [], False
+        from unittest import mock
+        for name, value in (("shutil.which", lambda tool: "C:/fake/" + tool), ("subprocess.run", self.fake)):
+            patcher = mock.patch(name, value)  # shared modules: undone after each test so other tests run for real
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.out = Path(tempfile.mkdtemp(), "ANSWER.md")
+        os.environ.pop("BUILDANYTHING_KEEP_SESSIONS", None)
+
+    def fake(self, cmd, **_):
+        self.calls.append(cmd)
+        if self.fail and ("exec" in cmd or "-p" in cmd):
+            return subprocess.CompletedProcess(cmd, 1, "", "quota reached")
+        if cmd[1] == "exec":
+            Path(cmd[cmd.index("-o") + 1]).write_text("1. A fault", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, '{"type":"thread.started","thread_id":"11111111-2222-3333-4444-555555555555"}\n', "")
+        if cmd[1] == "-p":
+            said = {"conversation_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "status": "SUCCESS", "response": "## C01 A case"}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(said), "")
+        return subprocess.CompletedProcess(cmd, 0, "Deleted", "")
+
+    def test_codex_session_is_deleted_after_the_answer_is_saved(self):
+        self.assertEqual(self.mod.ask("codex:m", "prompt", [], self.out), 0)
+        self.assertEqual(self.out.read_text(encoding="utf-8"), "1. A fault")
+        self.assertEqual(self.calls[-1], ["codex", "delete", "--force", "11111111-2222-3333-4444-555555555555"])
+
+    def test_antigravity_session_is_deleted_and_only_the_answer_kept(self):
+        self.assertEqual(self.mod.ask("agy:m", "prompt", [], self.out), 0)
+        self.assertEqual(self.out.read_text(encoding="utf-8"), "## C01 A case")
+        self.assertEqual(self.calls[-1], ["agy", "conversations", "clean", "--yes", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"])
+
+    def test_a_failed_expert_keeps_its_session(self):
+        self.fail = True
+        self.assertEqual(self.mod.ask("codex:m", "prompt", [], self.out), 1)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_sessions_can_be_kept_on_request(self):
+        os.environ["BUILDANYTHING_KEEP_SESSIONS"] = "1"
+        try:
+            self.assertEqual(self.mod.ask("agy:m", "prompt", [], self.out), 0)
+        finally:
+            os.environ.pop("BUILDANYTHING_KEEP_SESSIONS")
+        self.assertEqual(len(self.calls), 1)
 
 
 if __name__ == "__main__":
