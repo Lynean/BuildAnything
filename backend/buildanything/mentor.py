@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from .schema import BaseModel, Field
 
 from . import gates, workflow
 from .ledger import Actor, Ledger, LedgerError

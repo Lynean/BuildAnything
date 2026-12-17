@@ -6,12 +6,14 @@ from __future__ import annotations
 
 from . import shape
 
+import hashlib
+import json
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from .schema import BaseModel, Field
 
-from . import memo, depgraph, mechanical as mech, traceability
+from . import memo, depgraph, mechanical as mech, proof, traceability
 from .gateway import Gateway
 from .ledger import Actor, Ledger, LedgerError, ProjectState
 
@@ -20,7 +22,7 @@ import threading as _threading
 _NUMBERING = _threading.Lock()
 KINDS = ("part", "component", "requirement", "add_requirement", "drop_requirement", "deviation", "packet", "middleware", "other")
 NEEDS_A_REASON = ("drop_requirement", "deviation")
-PART_FIELDS = ("material", "process", "qty", "mass_g", "unit_cost", "remove")  # remove: true takes the part off the list
+PART_FIELDS = ("name", "material", "process", "qty", "mass_g", "unit_cost", "remove")  # remove: true takes the part off the list; name renames it when the design replaced what it was
 DEPARTMENTS = ("Electrical", "Mechanical", "Software", "Procurement", "Simulation")
 SYSTEM = Actor.system("headquarters")
 
@@ -184,7 +186,12 @@ def propose(ledger: Ledger, title: str, why: str, kind: str, target: str, detail
     elif kind == "requirement":
         if not record or record["type"] != "requirement" or not str(details.get("text", "")).strip():
             raise ChangeError("Choose a requirement and write its new wording.")
-    elif kind == "drop_requirement":
+    if kind in ("requirement", "add_requirement") and details.get("proof_needed"):
+        try:
+            proof.known(details["proof_needed"])
+        except proof.ProofError as exc:
+            raise ChangeError(str(exc)) from exc
+    if kind == "drop_requirement":
         if not record or record["type"] != "requirement" or record["status"] != "confirmed":
             raise ChangeError("Choose the requirement to drop.")
     elif kind == "deviation":
@@ -215,10 +222,11 @@ class MissedImpact(BaseModel):
 
 
 class ChangeReview(BaseModel):
-    recommendation: Literal["approve", "caution"]
+    recommendation: Literal["approve", "caution"] = Field(description="caution only for a real risk or conflict, named in risks. Also caution when a change would leave the product unable to do what the person asked (the fix is building the missing check, not blocking the product), or grows it beyond what they asked without need")
     summary: str = Field(description="Two sentences at most, in plain language")
     risks: list[str]
     missed: list[MissedImpact] = Field(description="Things the listed impact doesn't include. Empty if it looks complete")
+    conflicts_with: str | None = Field(default=None, description="The id of a locked directive this change plainly contradicts, or null")
 
 
 async def review(ledger: Ledger, gateway: Gateway, change_id: str) -> None:
@@ -227,9 +235,51 @@ async def review(ledger: Ledger, gateway: Gateway, change_id: str) -> None:
     output: ChangeReview = await gateway.run(
         agent="change_reviewer", output_type=ChangeReview,
         values={"project": state.meta, "change": {k: change[k] for k in ("title", "why", "kind", "details")} | {"target": _target_label(state, change["kind"], change.get("target", ""))}, "computed_impact": compute_impact(ledger, change),
-                "requirements": [r["fields"] for r in state.of_type("requirement", "confirmed")], "decisions": [d["fields"]["text"] for d in state.of_type("decision", "confirmed")]},
+                "requirements": [r["fields"] for r in state.of_type("requirement", "confirmed")], "decisions": [d["fields"]["text"] for d in state.of_type("decision", "confirmed")], "locked_directives": locked_directives(ledger)},
     )
     ledger.append(SYSTEM, "change.reviewed", id=change_id, review=output.model_dump())
+
+
+def file_review(ledger: Ledger, change_id: str, by: str, model: str, same_vendor: Any, found: dict[str, Any], actor: Actor) -> None:
+    """A review done outside the app, such as by a fresh subagent. It opens the change for the person's decision and never
+    makes that decision. Code can't check who the reviewer was, so it records what was said about them."""
+    from .schema import ValidationError
+
+    change = _fold(ledger).get(change_id)
+    if not change or change["status"] != "open":
+        raise ChangeError("That change is no longer open.")
+    if not by.strip() or not model.strip() or not isinstance(same_vendor, bool):
+        raise ChangeError("Say who reviewed it: by, model, and same_vendor (true if the author's model comes from the same company).")
+    if by.strip().lower() in {change["by"].lower(), actor.name.lower()}:
+        raise ChangeError("Whoever asked for a change can't review it.")
+    try:
+        output = ChangeReview.model_validate({"risks": [], "missed": [], **found})
+    except (ValidationError, TypeError) as exc:
+        raise ChangeError(f"The review isn't filled in correctly: {exc}") from exc
+    if not output.summary.strip() or (output.recommendation == "caution" and not output.risks):
+        raise ChangeError("Give a summary, and name the risks when advising caution.")
+    ledger.append(actor, "change.reviewed", id=change_id, review={**output.model_dump(), "by": by.strip()[:80], "model": model.strip()[:80], "same_vendor": same_vendor})
+
+
+def locked_directives(ledger: Ledger) -> list[dict[str, str]]:
+    """The person's locked rules, the highest authority in the project."""
+    from . import workflow as wf
+
+    return [{"id": d["id"], "title": d["title"], "rule": d["instruction"]} for d in wf.directives(ledger, only_enabled=True) if d["locked"] and d["authority"] == "human"]
+
+
+def directive_conflict(ledger: Ledger, review: dict[str, Any]) -> dict[str, str] | None:
+    """The locked directive the reviewer says this change contradicts, if it really is one of the person's locked rules."""
+    wanted = str((review or {}).get("conflicts_with") or "").strip()
+    return next((d for d in locked_directives(ledger) if wanted and d["id"] == wanted), None)
+
+
+def reading_code(ledger: Ledger, change_id: str) -> str:
+    """Identifies exactly what a reviewer read: the change and what it would replace."""
+    change = _fold(ledger).get(change_id) or {}
+    target = ledger.state().records.get(change.get("target", "")) or {}
+    said = [change_id, change.get("title"), change.get("why"), change.get("kind"), change.get("details"), target.get("fields")]
+    return hashlib.sha256(json.dumps(said, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:8]
 
 
 def view(ledger: Ledger) -> list[dict[str, Any]]:
@@ -241,6 +291,8 @@ def _view(ledger: Ledger) -> list[dict[str, Any]]:
     out = []
     for change in _fold(ledger).values():
         impact = change["decision"]["impact"] if change["status"] == "approved" else compute_impact(ledger, change)
+        if change["status"] == "open":
+            change = {**change, "code": reading_code(ledger, change["id"])}
         out.append({**change, "targetLabel": _target_label(state, change["kind"], change.get("target", "")), "impact": impact})
     return sorted(out, key=lambda c: -c["number"])
 
@@ -262,7 +314,7 @@ def waiting_review(ledger: Ledger) -> list[str]:
 
 
 class Route(BaseModel):
-    action: Literal["forward", "answer_from_record", "decline", "ask_person", "reword"]
+    action: Literal["forward", "answer_from_record", "decline", "ask_person", "reword"] = Field(description="forward: a department should handle it; set handler to the right one, even if another was suggested (a forwarded change request is routine and goes ahead). answer_from_record: an entry in recent_requests already answers it; give earlier_id. decline: outside the project's scope, repeating something settled, or conflicting with a recorded decision. ask_person: only the person can answer (their preferences, what they own, their money, photos or measurements of their hardware), any safety concern, or when unsure; one department asking for another's work (pins, wiring, a board ID, a protocol) is forward, never ask_person. reword: a request between departments for something nobody could hand over now, such as validating the whole design; say in reason the specific thing it could ask for instead")
     handler: Literal["Electrical", "Mechanical", "Software", "Procurement", "Simulation", "None"] = Field(description="Who should handle it. None when declining, or when asking the person")
     reason: str = Field(description="One plain sentence the requester will see")
     earlier_id: str | None = Field(description="For answer_from_record: the ID of the earlier request that already answers this")
@@ -310,6 +362,10 @@ async def triage(ledger: Ledger, gateway: Gateway, change_id: str) -> None:
     if copy:
         ledger.append(SYSTEM, "change.auto_rejected", id=change_id, reason=f"This repeats change {copy['number']}, which is {copy['status'] if copy['status'] == 'rejected' else 'still open'}.")
         return
+    conflict = directive_conflict(ledger, change["review"])
+    if conflict:  # the person already said no to this: decline it with their rule, instead of asking them again
+        ledger.append(SYSTEM, "change.auto_rejected", id=change_id, reason=f"It contradicts your locked rule \"{conflict['title']}\": {conflict['rule'][:200]}", directive=conflict["id"])
+        return
     impact = compute_impact(ledger, change)
     reasons = must_ask_person(ledger, change, change["review"], impact)
     if reasons:
@@ -354,14 +410,16 @@ def _apply(ledger: Ledger, change: dict[str, Any], actor: Actor) -> None:
                 ledger.append(SYSTEM, "record.superseded", id=net["id"])
     elif kind == "requirement":
         old = state.records[target]
-        new = ledger.propose(actor, "requirement", key=old["fields"].get("key", ""), text=str(details["text"]).strip(), verification=str(details.get("verification") or old["fields"].get("verification", "")), replaces=target)
+        new = ledger.propose(actor, "requirement", key=old["fields"].get("key", ""), text=str(details["text"]).strip(), verification=str(details.get("verification") or old["fields"].get("verification", "")), replaces=target,
+                             **({"proof_needed": proof.known(details["proof_needed"])} if details.get("proof_needed") else {}))
         ledger.append(actor, "record.confirmed", id=new)
         ledger.append(SYSTEM, "record.superseded", id=target)
     elif kind == "add_requirement":
         keys = [r["fields"].get("key", "") for r in state.of_type("requirement")]
         numbers = [int(k[1:]) for k in keys if k[:1] == "R" and k[1:].isdigit()]
         new = ledger.propose(actor, "requirement", key=f"R{max(numbers, default=0) + 1}", text=str(details["text"]).strip(),
-                             verification=str(details.get("verification", "")).strip(), person_said=str(details.get("person_said") or details["text"]).strip())
+                             verification=str(details.get("verification", "")).strip(), person_said=str(details.get("person_said") or details["text"]).strip(),
+                             **({"proof_needed": proof.known(details["proof_needed"])} if details.get("proof_needed") else {}))
         ledger.append(actor, "record.confirmed", id=new)
     elif kind == "drop_requirement":
         old = state.records[target]
@@ -401,6 +459,10 @@ def approve(ledger: Ledger, change_id: str, reason: str, actor: Actor) -> dict[s
         raise ChangeError("The reviewer advised caution. Say why you're going ahead.")
     if change["kind"] in NEEDS_A_REASON and len(reason.strip()) < 8:
         raise ChangeError("Say why you're accepting this, so the record explains it later.")
+    if change["kind"] == "part" and change["details"].get("remove") not in (True, "true", "yes"):
+        latest = (mech.parts_by_number(ledger.state()).get(change["target"]) or [None])[-1]
+        if latest and not any(k in mech.FIELD_CHECKS and latest["fields"].get(k) != v for k, v in change["details"].items()):
+            raise ChangeError("Approving this would change nothing: the part already has these values. Reject it, or ask for a change that differs.")
     impact = compute_impact(ledger, change) + change["review"]["missed"]
     ledger.append(actor, "change.approved", id=change_id, reason=reason.strip(), impact=impact)
     _apply(ledger, change, actor)

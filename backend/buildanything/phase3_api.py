@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from .schema import BaseModel
 from pypdf import PdfReader
 
 from . import gates, geometry, importer, mechanical as mech, procurement as proc

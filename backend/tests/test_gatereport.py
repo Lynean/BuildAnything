@@ -161,7 +161,7 @@ def test_report_says_what_is_blocking_and_proven(led):
     test_record(led)
     tr.record_result(led, tr.view(led)["tests"][0]["id"], None, "passed", "Tracked for a full minute", HUMAN)
     text = gr.report(led, "G4")
-    assert "# Check: Check the whole design before buying anything" in text and "1 of 1 requirements are proven" in text and "| R1 | R1 text | T1 | Proven |" in text and "**Ready.** Continue to Build" in text
+    assert "# Check: Check the whole design before buying anything" in text and "1 of 1 requirements are proven" in text and "| R1 | R1 text | T1 | Proven on the real device |" in text and "**Ready.** Continue to Build" in text
 
 
 def test_report_shows_accepted_risks_and_decisions_made_for_you(led):

@@ -166,3 +166,185 @@ def test_a_person_can_turn_the_fake_screen_to_match_the_real_one(tmp_path: Path)
     assert "#define BENCH_SCREEN_TURN 1" in bench.board_header(root / "firmware" / "board")
     with pytest.raises(ValueError):
         bench.set_screen(root, "board", "sideways")
+
+
+def test_esp32_native_usb_serial_is_the_laptop_link_on_the_bench(tmp_path: Path) -> None:
+    base = tmp_path / "firmware" / "xiao"
+    (base / "src").mkdir(parents=True)
+    (base / "include").mkdir()
+    (base / "platformio.ini").write_text("[env:device]\nplatform = espressif32\nboard = seeed_xiao_esp32s3\nframework = arduino\n")
+    (base / "src" / "main.cpp").write_text(
+        "#include <Arduino.h>\n#include <USB.h>\n#include <USBCDC.h>\n#include <esp32-hal-adc.h>\n#include <esp_timer.h>\nstatic USBCDC cdc(0);\n"
+        "static volatile uint32_t mv; static volatile int64_t us;\n"
+        "void setup() { cdc.begin(115200); USB.begin(); analogSetAttenuation(ADC_11db); mv = analogReadMilliVolts(1); us = esp_timer_get_time(); }\n"
+        "void loop() { if (cdc.available() && cdc.read() == 'p' && cdc.availableForWrite() > 0) cdc.print(\"pong\"); }\n")
+    folder = bench.bench_dir(tmp_path, "xiao")
+    (folder / "fakes").mkdir(parents=True)
+    (folder / "fakes" / "none.h").write_text('#pragma once\n#include "bench.h"\n')
+    (folder / "scenarios.cpp").write_text(
+        '#include "fakes.h"\n#include <string>\nBENCH_SCENARIO("Native USB answers", "R1") {\n  bench::run_ms(5);\n  bench::serial_send("p");\n'
+        '  double ms = bench::run_until([&] { return bench::serial_output().find("pong") != std::string::npos; }, 100);\n  bench::check(ms >= 0, "pong after %.2f ms", ms);\n}\n')
+    result = bench.run(tmp_path, "xiao")
+    assert result["stage"] == "run" and result["scenarios"][0]["passed"], result
+
+
+def test_the_engine_bench_action_runs_and_records_the_result(tmp_path: Path) -> None:
+    import asyncio
+
+    from buildanything.engine import BuildAnythingEngine
+    from buildanything.ledger import Actor, Ledger
+
+    root = _project(tmp_path / "proj", 6000000)
+    Ledger(root).append(Actor.human("owner"), "project.created", name="Bench", aim="A", scope="S")
+    eng = BuildAnythingEngine.__new__(BuildAnythingEngine)
+    eng.ledger = lambda _pid: Ledger(root)  # type: ignore[method-assign]
+    out = asyncio.run(eng.software_action("proj", "run_bench", {"device": "board"}, actor="cli"))
+    assert out["bench"]["stage"] == "run"
+
+
+def test_the_bench_leaves_out_files_the_host_test_list_marks_test_only(tmp_path):
+    import json
+    from buildanything import bench
+
+    base = tmp_path / "firmware" / "dev"
+    (base / "src").mkdir(parents=True)
+    (base / "host_tests.json").write_text(json.dumps({"tests": [{"name": "t", "sources": ["src/*.cpp"], "exclude": ["*_test.cpp", "host_*.cpp"]}]}))
+    assert bench._test_only(base) == ["*_test.cpp", "host_*.cpp"]
+    (base / "host_tests.json").write_text("not json")
+    assert bench._test_only(base) == []
+
+
+def test_the_bench_keeps_real_firmware_files_a_test_swaps_for_fakes(tmp_path):
+    from buildanything import bench
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "battery.cpp").write_text("bool Battery_Read(unsigned *mv) { *mv = 7400; return true; }\n")
+    (src / "host_battery_test.cpp").write_text("bool Battery_Read(unsigned *mv) { return false; }\nint main(void) { return 0; }\n")
+    (src / "app.cpp").write_text("void setup() {}\n")
+    patterns = ["host_*.cpp", "battery.cpp"]                  # the test excludes the real battery.cpp to use its own fake
+    assert bench._is_test_program(src / "host_battery_test.cpp", patterns)
+    assert not bench._is_test_program(src / "battery.cpp", patterns)   # real firmware: the bench needs it
+    assert not bench._is_test_program(src / "app.cpp", patterns)
+
+
+def test_freertos_tasks_run_on_the_bench_clock_alongside_loop(tmp_path: Path) -> None:
+    base = tmp_path / "firmware" / "xiao"
+    (base / "src").mkdir(parents=True)
+    (base / "include").mkdir()
+    (base / "platformio.ini").write_text("[env:device]\nplatform = espressif32\nboard = seeed_xiao_esp32s3\nframework = arduino\n")
+    (base / "src" / "main.cpp").write_text(
+        "#include <Arduino.h>\n#include <freertos/FreeRTOS.h>\n#include <freertos/task.h>\n"
+        "volatile int ticks = 0, once = 0, loops = 0;\n"
+        "static void ticker(void*) { for (;;) { ticks++; vTaskDelay(pdMS_TO_TICKS(10)); } }\n"
+        "static void starter(void*) { delay(5); once++; vTaskDelete(NULL); once += 100; }\n"
+        "void setup() { xTaskCreate(ticker, \"tick\", 2048, NULL, 1, NULL); xTaskCreatePinnedToCore(starter, \"start\", 2048, NULL, 1, NULL, 1); }\n"
+        "void loop() { loops++; }\n")
+    folder = bench.bench_dir(tmp_path, "xiao")
+    (folder / "fakes").mkdir(parents=True)
+    (folder / "fakes" / "none.h").write_text('#pragma once\n#include "bench.h"\n')
+    (folder / "scenarios.cpp").write_text(
+        '#include "fakes.h"\nextern volatile int ticks, once, loops;\nBENCH_SCENARIO("Tasks share the bench", "R1") {\n  bench::run_ms(100);\n'
+        '  bench::check(ticks >= 10 && ticks <= 11, "ticker ran %d times in 100 ms", ticks);\n  bench::check(once == 1, "one-shot task ran %d", once);\n'
+        '  bench::check(loops > 1000, "loop ran %d times", loops);\n}\n')
+    result = bench.run(tmp_path, "xiao")
+    assert result["stage"] == "run" and result["scenarios"][0]["passed"], result
+
+
+def test_build_bench_rewrites_a_named_wrong_fake_and_keeps_the_rest(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+
+    from buildanything import benchwriter, ci
+    from buildanything.ledger import Ledger
+
+    parts = [{"component": {"id": "com_imu", "fields": {"part_number": "Adafruit 4754 BNO085"}}, "built_in": False, "connections": []},
+             {"component": {"id": "com_res", "fields": {"part_number": "Vishay 10K"}}, "built_in": False, "connections": []}]
+    calls: list[tuple[str, str]] = []
+
+    async def fake_write(_l, _g, _r, _d, part, correction=""):
+        calls.append((part["component"]["id"], correction))
+        return {"part_number": part["component"]["fields"]["part_number"]}
+
+    async def scenarios(*_a):
+        return {"not_covered": []}
+
+    monkeypatch.setattr(benchwriter, "parts_for", lambda *_a: parts)
+    monkeypatch.setattr(benchwriter, "fakes", lambda *_a: [{"component": "com_imu", "file": "imu.h"}, {"component": "com_res", "file": "res.h"}])
+    monkeypatch.setattr(benchwriter, "write_fake", fake_write)
+    monkeypatch.setattr(benchwriter, "write_scenarios", scenarios)
+    monkeypatch.setattr(benchwriter.bench, "run", lambda *_a: {"ran": True, "scenarios": []})
+    monkeypatch.setattr(benchwriter.bench, "fingerprint", lambda *_a: "fp")
+    monkeypatch.setattr(ci, "record", lambda *_a, **_k: None)
+    led = Ledger(tmp_path)
+    run = lambda **kw: asyncio.run(benchwriter.build_bench(led, None, tmp_path, "board", **kw))  # type: ignore[arg-type]
+
+    run()
+    assert calls == []  # both fakes exist: nothing rewritten
+    run(rewrite="adafruit 4754  bno085", why="Sends the channel-0 advertisement after reset.")
+    assert calls == [("com_imu", "Sends the channel-0 advertisement after reset.")]
+    assert "No part called" in run(rewrite="Nope", why="x")["error"]
+    assert "Say why" in run(rewrite="Vishay 10K")["error"]
+
+
+def test_a_failed_scenario_rewrite_keeps_the_previous_scenarios(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from buildanything import benchwriter
+    from buildanything.ledger import Ledger
+
+    target = bench.bench_dir(tmp_path, "board") / "scenarios.cpp"
+    target.parent.mkdir(parents=True)
+    target.write_text("BENCH_SCENARIO(old)")
+
+    class Bad:
+        async def run(self, **_k):
+            return SimpleNamespace(code="no scenarios here", covered=[], not_covered=[])
+
+    monkeypatch.setattr(benchwriter, "fakes", lambda *_a: [])
+    out = asyncio.run(benchwriter.write_scenarios(Ledger(tmp_path), Bad(), tmp_path, "board"))  # type: ignore[arg-type]
+    assert "previous scenarios were kept" in out["error"]
+    assert target.read_text() == "BENCH_SCENARIO(old)"
+
+
+def test_bench_results_show_the_first_i2c_transfers(tmp_path: Path) -> None:
+    base = tmp_path / "firmware" / "xiao"
+    (base / "src").mkdir(parents=True)
+    (base / "include").mkdir()
+    (base / "platformio.ini").write_text("[env:device]\nplatform = espressif32\nboard = seeed_xiao_esp32s3\nframework = arduino\n")
+    (base / "src" / "main.cpp").write_text(
+        "#include <Arduino.h>\n#include <Wire.h>\n"
+        "void setup() { Wire.begin(); Wire.beginTransmission(0x4A); Wire.write((uint8_t)5); Wire.endTransmission(); Wire.requestFrom(0x4A, 4); }\nvoid loop() {}\n")
+    folder = bench.bench_dir(tmp_path, "xiao")
+    (folder / "fakes").mkdir(parents=True)
+    (folder / "fakes" / "none.h").write_text('#pragma once\n#include "bench.h"\n')
+    (folder / "scenarios.cpp").write_text('#include "fakes.h"\nBENCH_SCENARIO("Bus", "R1") {\n  bench::run_ms(1);\n  bench::check(false, "always fails");\n}\n')
+    result = bench.run(tmp_path, "xiao")
+    bus = result["scenarios"][0]["bus"]
+    assert "I2C write 0x4A 1 bytes [05] no device acked" in bus[0] and "I2C read 0x4A 0 bytes no device answered" in bus[1], bus
+
+
+def test_a_fake_rewrite_carries_every_earlier_correction(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from buildanything import benchwriter
+    from buildanything.ledger import Actor, Ledger
+
+    led = Ledger(tmp_path)
+    led.append(Actor.system('bench'), "bench.fake_written", device="board", component="com_imu", file="imu.h", rules=1, gaps=[], corrected="Send reset-complete on channel 1.")
+    seen: list[str] = []
+
+    class Writer:
+        async def run(self, **kw):
+            seen.append(kw["values"]["feedback"])
+            raise RuntimeError("stop here")
+
+    for name in ("_facts", "_limits", "pages_for"):
+        monkeypatch.setattr(benchwriter, name, lambda *_a: "")
+    monkeypatch.setattr(benchwriter, "write_parts_header", lambda *_a: None)
+    monkeypatch.setattr(benchwriter, "fakes", lambda *_a: [])
+    part = {"component": {"id": "com_imu", "fields": {"part_number": "BNO085", "role": "IMU"}}, "built_in": False, "connections": []}
+    with pytest.raises(RuntimeError):
+        asyncio.run(benchwriter.write_fake(led, Writer(), tmp_path, "board", part, "Send the Initialize Response on channel 2."))  # type: ignore[arg-type]
+    assert "Initialize Response on channel 2" in seen[0] and "Still true from an earlier correction: Send reset-complete on channel 1." in seen[0]

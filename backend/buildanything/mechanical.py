@@ -12,6 +12,7 @@ from typing import Any
 from .ledger import Actor, Ledger, LedgerError, ProjectState
 
 FIELD_CHECKS = {
+    "name": ["Drawings"],
     "material": ["Strength", "Stiffness", "Mass", "Cost", "Manufacturing process", "Thermal"],
     "file": ["Clearance", "Motion sweep", "Strength", "Mass", "Drawings"],
     "process": ["Manufacturing process", "Cost"],
@@ -125,12 +126,12 @@ def rollup(ledger: Ledger, state: ProjectState) -> dict[str, Any]:
 
 
 def set_budget(ledger: Ledger, kind: str, limit: float, actor: Actor, currency: str = "") -> None:
-    if kind not in ("mass_g", "cost") or limit <= 0:
-        raise MechanicalError("Enter a budget above zero.")
+    if kind not in ("mass_g", "cost", "owned_cost") or limit <= 0:
+        raise MechanicalError("Enter a budget above zero. owned_cost is what you already paid for parts you own.")
     code = currency.strip().upper()
     if code and not re.fullmatch(r"[A-Z]{3}", code):
         raise MechanicalError("Use a three-letter currency code, such as SGD.")
-    ledger.append(actor, "budget.set", budget=kind, limit=limit, **({"currency": code} if code and kind == "cost" else {}))
+    ledger.append(actor, "budget.set", budget=kind, limit=limit, **({"currency": code} if code and kind in ("cost", "owned_cost") else {}))
 
 
 def bom_csv(parts: list[dict[str, Any]]) -> str:

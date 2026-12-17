@@ -16,11 +16,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-import serial
-import serial.tools.list_ports
+from .extras import later
 
 from . import connectors as conn, debugging, firmware as fw
 from .ledger import Actor, Ledger, LedgerError
+
+serial = later("serial", "pyserial")
+list_ports = later("serial.tools.list_ports", "pyserial")
 
 ESPRESSIF_USB = 0x303a
 BACKUP_FILE = re.compile(r"^([a-z0-9]+)-([0-9a-f]{12})-[0-9a-zA-Z_-]*full\.bin$")
@@ -40,7 +42,7 @@ class FlashError(LedgerError):
 
 def ports() -> list[dict[str, Any]]:
     """USB serial ports only. Bluetooth entries have no USB ID, and flashing to one would just hang."""
-    return [{"port": p.device, "vid": p.vid, "pid": p.pid, "description": p.description} for p in sorted(serial.tools.list_ports.comports(), key=lambda x: x.device) if p.vid]
+    return [{"port": p.device, "vid": p.vid, "pid": p.pid, "description": p.description} for p in sorted(list_ports.comports(), key=lambda x: x.device) if p.vid]
 
 
 def _lock(port: str):

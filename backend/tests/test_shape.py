@@ -168,3 +168,19 @@ def test_an_unticked_requirement_shows_on_headquarters(led):
 def test_a_finding_fix_goes_to_a_department_on_the_team():
     assert gatereport._finding_owner("The wiring and pin voltages are wrong", ["Software"]) == "Software"
     assert gatereport._finding_owner("anything", ["Mechanical"]) == "Mechanical"
+
+
+def test_approving_without_changes_takes_the_proposed_shape_not_the_defaults(led):
+    """The Clap Lamp (2026-12-07) was approved from the CLI and got four departments and seven gates instead of the
+    Electrical, Software and Simulation team its Concept Partner proposed. The new screen has no shape picker either."""
+    concept(led, shape={"team": ["Software", "Simulation"], "gates": [{"id": "G0", "name": "Idea"}, {"id": "G2", "name": "Plan"}, {"id": "G6", "name": "Prove"}]})
+    hq.approve_concept(led, HUMAN)
+    state = led.state()
+    assert shape.team(state) == ["Software", "Simulation"]
+    assert gates.order(state) == ["G0", "G2", "G6"]
+
+
+def test_approving_an_old_draft_with_no_proposed_shape_keeps_the_defaults(led):
+    concept(led)
+    hq.approve_concept(led, HUMAN)
+    assert shape.team(led.state()) == ["Electrical", "Mechanical", "Software", "Procurement"]

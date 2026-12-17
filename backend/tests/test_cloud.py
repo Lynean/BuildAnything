@@ -255,3 +255,21 @@ def test_several_steps_go_in_one_request_and_a_trusted_operation_runs_without_as
     assert other["status"] == "waiting"  # trust is per department and project
     with pytest.raises(PermissionDenied):
         store.set_trust("demo", "create_note", "proj", "Software", True, AGENT)
+
+
+def test_duplicate_and_piled_up_change_requests_are_not_queued_again(store, server):
+    """Agents re-sent near-identical requests while earlier ones waited; the person's queue stays short."""
+    store.propose(api_manifest(server), "", AGENT)
+    store.decide("demo", True, "", HUMAN)
+    store.set_key("demo", "token", "tok-123456", HUMAN)
+    first = run(store.request_write("demo", "create_note", {"text": "a"}, "First.", "proj", "Software", Actor.agent("software")))
+    again = run(store.request_write("demo", "create_note", {"text": "a"}, "Same again.", "proj", "Software", Actor.agent("software")))
+    assert again["request"] == first["request"] and again["status"] == "waiting" and "already waiting" in again["note"]
+    run(store.request_write("demo", "create_note", {"text": "b"}, "Second.", "proj", "Software", Actor.agent("software")))
+    third = run(store.request_write("demo", "create_note", {"text": "c"}, "Third.", "proj", "Software", Actor.agent("software")))
+    assert third["status"] == "not_sent" and "already waiting" in third["error"]
+    assert len([r for r in store.requests() if r["status"] == "waiting"]) == 2
+    other = run(store.request_write("demo", "create_note", {"text": "c"}, "Other dept.", "proj", "Mechanical", Actor.agent("mechanical")))
+    assert other["status"] == "waiting"  # the cap is per department
+    run(store.decide_write(first["request"], False, "", HUMAN))
+    assert run(store.request_write("demo", "create_note", {"text": "c"}, "Room again.", "proj", "Software", Actor.agent("software")))["status"] == "waiting"

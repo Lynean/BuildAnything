@@ -6,9 +6,15 @@ class TwoWire : public Stream {
   TwoWire(int bus = 0) : bus_(bus) {}
   void begin();
   void begin(uint8_t own_address) { (void)own_address; begin(); }
-  void begin(int sda, int scl, uint32_t hz = 100000) { (void)sda; (void)scl; begin(); setClock(hz); }
-  void end() {}
-  void setClock(uint32_t hz) { hz_ = hz; }
+  // ESP32 core: these return bool (true: the bus is ready); AVR and STM32 code that ignores the result is unaffected
+  bool begin(int sda, int scl, uint32_t hz = 100000) { (void)sda; (void)scl; begin(); setClock(hz ? hz : 100000); return true; }
+  bool begin(uint8_t own_address, int sda, int scl, uint32_t hz) { (void)own_address; return begin(sda, scl, hz); }
+  bool end() { return true; }
+  bool setClock(uint32_t hz) { hz_ = hz; return true; }
+  uint32_t getClock() { return hz_; }
+  bool setPins(int, int) { return true; }
+  void setTimeOut(uint16_t ms) { timeout_ms_ = ms; }
+  uint16_t getTimeOut() { return timeout_ms_; }
   void setSDA(uint32_t) {}
   void setSCL(uint32_t) {}
   void beginTransmission(uint8_t address);
@@ -30,6 +36,7 @@ class TwoWire : public Stream {
  private:
   int bus_;
   uint32_t hz_ = 100000;
+  uint16_t timeout_ms_ = 50;
   uint8_t address_ = 0;
   uint8_t tx_[256];
   size_t tx_len_ = 0;

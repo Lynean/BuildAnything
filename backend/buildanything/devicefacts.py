@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from .schema import BaseModel, Field
 
 from . import datasheets as ds
 from . import documents
@@ -63,7 +63,7 @@ class FactOut(BaseModel):
 
 
 class FactSheet(BaseModel):
-    facts: list[FactOut]
+    facts: list[FactOut] = Field(description="Only what the page states, with its exact words; empty when it has none. A value worked out from the page's numbers (a max SPI clock from the min period, the SPI mode from the latching edge and idle level) sets derived and shows the working. Keep the page's qualifier: max stays max. For a document covering several variants, only facts for the variant named in part, none if part names none. A pin- or jumper-selected address goes in i2c_address_options or i2c_address_select")
 
 
 RATIO = re.compile(r"(\d+(?:\.\d+)?)\s*:\s*1(?!\d)")

@@ -67,3 +67,22 @@ def test_departments_can_ask_for_a_tool(app):
     assert sv.ask(app, "proj", "Mechanical", "fea.frame", "Check member forces in the bridge truss.").startswith("Asked")
     assert "already" in sv.ask(app, "proj", "Mechanical", "fea.frame", "Check member forces in the bridge truss.")
     assert sv.asks(app)[0]["department"] == "Mechanical" and sv.providers_of("fea.frame") == []
+
+
+def test_project_environments_get_pip_so_agents_can_run_it(tmp_path, monkeypatch):
+    """uv venv leaves pip out; an agent's own `python -m pip` then failed with 'No module named pip'."""
+    import subprocess as sp
+    from buildanything import software
+
+    calls = []
+    monkeypatch.setattr(software.shutil, "which", lambda name: "uv" if name == "uv" else None)
+    monkeypatch.setattr(software.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or sp.CompletedProcess(cmd, 0, "", ""))
+    env = tmp_path / ".venv"
+    python = env / ("Scripts/python.exe" if software.os.name == "nt" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.write_text("")
+    software.ensure_pip(env, python)
+    assert calls == [["uv", "pip", "install", "--python", str(python), "pip"]]
+    (env / ("Lib/site-packages/pip" if software.os.name == "nt" else "lib/python3.11/site-packages/pip")).mkdir(parents=True)
+    software.ensure_pip(env, python)
+    assert len(calls) == 1  # already there: nothing to do

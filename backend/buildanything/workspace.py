@@ -113,7 +113,7 @@ Generated code is in `interfaces/generated/`, and copied into each device that u
 
 ## Proof that it works
 
-Of {trace['total']} requirements. Proven: {c['proven']}. Accepted deviations: {c['deviated']}. Failed: {c['failed']}. To test again: {c['retest']}. Not tested yet: {c['not_tested']}. Test awaiting approval: {c['needs_approval']}. No test: {c['no_test']}.
+Of {trace['total']} requirements. Proven: {c['proven']}. Accepted deviations: {c['deviated']}. Needs stronger proof: {c['partial']}. Failed: {c['failed']}. Couldn't be tested: {c['blocked']}. To test again: {c['retest']}. Not tested yet: {c['not_tested']}. Test awaiting approval: {c['needs_approval']}. No test: {c['no_test']}.
 
 ## Problems still open
 

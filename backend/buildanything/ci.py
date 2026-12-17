@@ -21,9 +21,15 @@ def _results(ledger: Ledger) -> dict[tuple[str, str], dict[str, Any]]:
     return {(e["data"]["stage"], e["data"]["key"]): e["data"] for e in ledger.events() if e["kind"] == "ci.result"}
 
 
-def record(ledger: Ledger, stage: str, key: str, ok: bool, problems: list[str], owners: list[str] | None = None, ran: bool = True) -> None:
-    extra = {"owners": owners[:8]} if owners else {}
-    ledger.append(SYSTEM, "ci.result", stage=stage, key=key, ok=ok, problems=problems[:8], ran=ran, **extra)
+def record(ledger: Ledger, stage: str, key: str, ok: bool, problems: list[str], owners: list[str] | None = None, ran: bool = True,
+           outputs: list[dict[str, Any]] | None = None) -> None:
+    """outputs: [{name, ok, tail}] - the last lines each check printed, so a value it measured can back a test result."""
+    extra: dict[str, Any] = {"owners": owners[:8]} if owners else {}
+    if outputs:
+        extra["outputs"] = [{"name": str(o.get("name", ""))[:60], "ok": bool(o.get("ok")), "tail": str(o.get("tail", ""))[-300:]} for o in outputs[:24]]
+    from . import evidence
+
+    ledger.append(SYSTEM, "ci.result", stage=stage, key=key, ok=ok, problems=problems[:8], ran=ran, versions=evidence.stamp(ledger), **extra)
 
 
 def _generator_hash() -> str:
@@ -49,8 +55,25 @@ def _wanted(ledger: Ledger) -> list[tuple[str, str]]:
 
 
 def pending(ledger: Ledger) -> list[tuple[str, str]]:
-    known = _results(ledger)
-    return [item for item in _wanted(ledger) if item not in known]
+    """Checks that can run now. A bench waits for its firmware to build, so it isn't pending while that build fails: counting it
+    made Headquarters pick the check step again and again, doing nothing each time."""
+    known, wanted = _results(ledger), _wanted(ledger)
+    return _runnable(wanted, known)
+
+
+def _runnable(wanted: list[tuple[str, str]], known: dict[tuple[str, str], dict[str, Any]]) -> list[tuple[str, str]]:
+    out = []
+    for stage, key in wanted:
+        if (stage, key) in known:
+            continue
+        name, _, device = stage.partition(":")
+        if name == "Bench":
+            firmware_key = next((k for s, k in wanted if s == f"Firmware:{device}"), None)
+            built = known.get((f"Firmware:{device}", firmware_key)) if firmware_key else None
+            if not built or not built.get("ok"):
+                continue
+        out.append((stage, key))
+    return out
 
 
 def _interface(ledger: Ledger) -> list[str]:
@@ -59,13 +82,18 @@ def _interface(ledger: Ledger) -> list[str]:
 
 
 async def run_pending(ledger: Ledger) -> int:
-    """Builds and compiles go off the main thread, because each can take a minute."""
-    jobs = pending(ledger)
+    """Builds and compiles go off the main thread, because each can take a minute. So does working out what is wanted:
+    it hashes every source file, and doing it on the event loop (once per stored result, as it used to) froze the server."""
+    wanted = await asyncio.to_thread(_wanted, ledger)
+    done = await asyncio.to_thread(_results, ledger)
+    jobs = [w for w in wanted if w not in done and not w[0].startswith("Bench")]
+    jobs += [w for w in _runnable(wanted, done) if w[0].startswith("Bench")]
     jobs.sort(key=lambda j: j[0].startswith("Bench"))  # The bench runs after the firmware it needs has built.
     for stage, key in jobs:
         name, _, device = stage.partition(":")
         if name == "Bench":
-            built = next((r for (s, k), r in _results(ledger).items() if s == f"Firmware:{device}" and (s, k) in _wanted(ledger)), None)
+            results = await asyncio.to_thread(_results, ledger)
+            built = next((r for (s, k), r in results.items() if s == f"Firmware:{device}" and (s, k) in wanted), None)
             if not built or not built["ok"]:
                 continue  # Waits until the firmware builds with the real toolchain.
             result = await asyncio.to_thread(bench.run, ledger.root, device)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 
+import difflib
 import hashlib
 import json
 import re
@@ -11,14 +12,14 @@ import subprocess
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from .schema import BaseModel, Field
 
 from . import connectors as conn, datasheets as ds
 from . import debugging, interfaces
 from .debugging import fingerprint
 from . import devicefacts
 from .page_memory import PageSession, current_notes, notes_text
-from .gateway import Gateway
+from .gateway import Gateway, SpendLimitReached
 from .ledger import Actor, Ledger, ProjectState
 
 BLOCK_START = re.compile(r"^\s*(?:/\*|#)\s*@block\s+(\{.*\})\s*(?:\*/)?\s*$")
@@ -234,6 +235,39 @@ def code_reader(root: Path, device: str):
         return {"path": path, "text": text[:40_000], "truncated": len(text) > 40_000}
 
     return read_code
+
+
+LIBRARY_FILES = (".h", ".hpp", ".c", ".cpp", ".md", ".txt", ".properties", ".json")
+
+
+def library_reader(root: Path, device: str):
+    """Read-only access to the libraries a board's build downloaded (.pio/libdeps) and its own lib/ folder. Without it the
+    writers guessed a library's API: departments asked five times on 2026-12-07 to see the BNO08x headers."""
+    from . import bench
+
+    base = root / "firmware" / device
+
+    def read_library(library: str = "", file: str = "") -> dict[str, Any]:
+        """See a library this board uses, so code calls its real API instead of a guessed one. No arguments: every installed
+        library and its headers. library: that library's files (headers first, then sources and its README). library and file:
+        that file's text. Build the firmware once if nothing is installed yet."""
+        libs = {p.name: p for p in bench.libraries(base)}
+        if not library.strip():
+            return {"libraries": {n: sorted(q.relative_to(p).as_posix() for q in p.rglob("*.h*") if q.is_file())[:40] for n, p in libs.items()}
+                    or "None installed yet. The first firmware build downloads the libraries named in platformio.ini."}
+        folder = libs.get(library.strip()) or next((p for n, p in libs.items() if n.lower() == library.strip().lower()), None)
+        if folder is None:
+            return {"error": f"No library called {library}. Installed: {', '.join(libs) or 'none'}."}
+        if not file.strip():
+            files = sorted((q for q in folder.rglob("*") if q.is_file() and q.suffix.lower() in LIBRARY_FILES), key=lambda q: (q.suffix not in (".h", ".hpp"), q.as_posix()))
+            return {"library": folder.name, "files": [q.relative_to(folder).as_posix() for q in files][:80]}
+        target = (folder / file.strip().lstrip("/\\")).resolve()
+        if folder.resolve() not in target.parents or not target.is_file() or target.suffix.lower() not in LIBRARY_FILES:
+            return {"error": "Not one of this library's text files. Call with only library to list them."}
+        text = target.read_text(encoding="utf-8", errors="replace")
+        return {"library": folder.name, "file": file, "text": text[:40_000], "truncated": len(text) > 40_000}
+
+    return read_library
 
 
 def write_files(root: Path, device: str, files: list[FileOut], host: bool = False) -> list[str]:
@@ -528,9 +562,18 @@ def write_platformio(root: Path, device: str, board: str, flags: str = "") -> No
 
 
 def resolve_board(root: Path, device: str, board: str) -> str:
+    """The board to build for. An agent's guess at a board name (say, a product name with '_sense' added) isn't a PlatformIO
+    board: if the device already has a board, that one is kept; otherwise the closest real names are suggested."""
     config = device_config(root, device)
+    board = (board or "").strip()
     if board:
-        return board
+        catalog = board_catalog()
+        if not catalog or board in catalog:
+            return board
+        if config:
+            return config["board"]
+        close = difflib.get_close_matches(board, list(catalog), n=3, cutoff=0.6)
+        raise ValueError(f"{board} isn't a known PlatformIO board." + (f" Did you mean {', '.join(close)}?" if close else " Choose this device's board on its Device tab."))
     if config:
         return config["board"]
     raise ValueError("Choose this device's board first, on its Device tab.")
@@ -666,11 +709,18 @@ def pin_defines(state: ProjectState) -> dict[str, str]:
     for net in confirmed + [n for n in state.of_type("net", "proposed") if n["fields"]["name"] not in named]:
         if net["fields"]["kind"] in ("power", "ground"):
             continue
+        key = re.sub(r"[^A-Z0-9]+", "_", net["fields"]["name"].upper()).strip("_")
         for member in net["fields"]["members"]:
             match = re.fullmatch(r"(?:GPIO|IO)_?(\d+)|(P[A-K]\d{1,2})", str(member["pin"]).strip(), re.I)
             if match:
-                out[re.sub(r"[^A-Z0-9]+", "_", net["fields"]["name"].upper()).strip("_")] = match.group(1) or match.group(2).upper()
+                out[key] = match.group(1) or match.group(2).upper()
                 break
+        else:
+            # Arduino board labels (D6, A0 on XIAO, Nano, Uno): the board's core defines them, and so does the bench.
+            members = sorted(net["fields"]["members"], key=lambda m: not m.get("is_controller"))
+            label = next((str(m["pin"]).strip().upper() for m in members if re.fullmatch(r"[DA]\d{1,2}", str(m["pin"]).strip(), re.I)), None)
+            if label:
+                out[key] = label
     return out
 
 
@@ -708,7 +758,8 @@ def pin_problems(root: Path, state: ProjectState) -> list[str]:
         every_board += code
         settings = (base / "platformio.ini").read_text(encoding="utf-8") if (base / "platformio.ini").exists() else ""
         out += [f"{device}'s code switches part of itself off with {name}, and nothing turns it on. Remove the switch." for name in switched_off(code, settings)]
-        out += [f"{device}'s code writes {name} before pinMode makes it an output, so the write is lost. Call pinMode first." for name in written_before_output(code)]
+        if "ststm32" in settings:  # only STM32 loses the write; on AVR and ESP32 a LOW preload before OUTPUT is the glitch-free way to start a pin off
+            out += [f"{device}'s code writes {name} before pinMode makes it an output, so the write is lost on STM32. Call pinMode first." for name in written_before_output(code)]
     unused = sorted(name for name in defines if f"BA_PIN_{name}" not in every_board and not BUILT_IN_LINK.search(name))
     if boards and every_board and unused:
         out.append(f"{boards[0]}'s code never uses these agreed pins: {', '.join(unused)}. Every wire the person connected has a job, so use them.")
@@ -761,7 +812,8 @@ def stubs(code: str) -> list[str]:
 
 def layer_problems(plan: list[ModulePlan], files: list[FileOut], existing: list[str], pins: dict[str, str], layers: tuple[str, ...] = LAYERS, known: list[ModulePlan] | None = None) -> list[str]:
     """The FIRMWARE skill's layers, checked by code: plan first, includes go down, and only drivers touch pins.
-    layers are the ones this call may write. known are modules the other department already planned."""
+    layers are the ones this call may write. known is the stored plan (drivers and middleware already planned): a new plan
+    may list only the modules it changes, and the others still count for uses and pin ownership."""
     problems = []
     paths = {f.path for f in files} | set(existing)
     plan = [m for m in plan if m.layer in layers]  # Modules from the other department's layers are theirs, so they aren't checked here.
@@ -803,11 +855,14 @@ def layer_problems(plan: list[ModulePlan], files: list[FileOut], existing: list[
             problems.append(f"{f.path} belongs to {owner}, because the {'app' if owner == 'Software' else layer} layer is theirs.")
     if "driver" not in layers:
         return problems
-    owned = {p.removeprefix("BA_PIN_") for m in plan if m.layer == "driver" for p in m.pins}
+    # A write may plan only the modules it touches; the stored plan keeps the rest (lower_plan), so their pins stay owned.
+    replaced = {(m.layer, m.name) for m in plan}
+    kept = [m for m in (known or []) if (m.layer, m.name) not in replaced]
+    owned = {p.removeprefix("BA_PIN_") for m in plan + kept if m.layer == "driver" for p in m.pins}
     orphans = sorted(name for name in pins if name not in owned and not BUILT_IN_LINK.search(name))
     if orphans:
         problems.append(f"No driver in the plan owns these agreed pins: {', '.join(orphans)}. Give each pin to one driver.")
-    if pins and not any(m.layer == "driver" for m in plan):
+    if pins and not any(m.layer == "driver" for m in plan + kept):
         problems.append("The plan has no driver, but this board has agreed pins. Plan a driver for each peripheral.")
     return problems
 
@@ -891,12 +946,19 @@ def frozen_problems(ledger: Ledger, root: Path, device: str, files: list[FileOut
 
 
 def lower_plan(ledger: Ledger, device: str) -> list[ModulePlan]:
-    """The drivers and middleware Electrical last planned for this board."""
+    """The drivers and middleware Electrical planned for this board: the newest plan of each module whose file is still on disk.
+    A write that touches only some modules does not drop the others from the plan."""
+    base = ledger.root / "firmware" / device / "src"
+    merged: dict[tuple[str, str], ModulePlan] = {}
     for e in reversed(ledger.events()):
         if e["kind"] == "firmware.generated" and e["data"]["device"] == device and e["data"].get("plan") and e["data"].get("scope", "all") in ("lower", "all"):
-            return [ModulePlan(**m) for m in e["data"]["plan"] if m["layer"] in ("driver", "mid")]
+            for m in e["data"]["plan"]:
+                key = (m["layer"], m["name"])
+                if m["layer"] in ("driver", "mid") and key not in merged and any((base / m["layer"]).glob(f"{m['name']}.*")):
+                    merged[key] = ModulePlan(**m)
+    if merged:
+        return list(merged.values())
     # Imported code was never planned by Electrical: the modules already on disk are the plan, so the app can build on them.
-    base = ledger.root / "firmware" / device / "src"
     found = []
     for layer, folder in (("driver", "driver"), ("mid", "mid")):
         names = sorted({p.stem for p in (base / folder).glob("*") if p.suffix in (".h", ".hpp", ".cpp", ".c")}) if (base / folder).is_dir() else []
@@ -938,8 +1000,21 @@ async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, bo
     devicefacts.write_header(root, state, device)
     saved_paths: set[str] = set()  # blocks kept from attempts that partly passed
     held_back: list[str] = []
-    for attempt in range(3):
-        output: FirmwareOut = await gateway.run(agent="firmware", values=values(feedback), output_type=FirmwareOut, tools=[*session.tools(), code_reader(root, device)], request_limit=40)
+    from .effort import Effort
+
+    work = Effort(ledger, "firmware")
+    stopped = ""
+    for attempt in range(work.max_tries):
+        if attempt and (stopped := work.stop_reason([a["details"] for a in attempts])):
+            break  # keeps going while attempts change what's wrong and the task stays under its cost cap
+        tier = work.tier("firmware")  # Fast first; Standard once a check has refused an attempt
+        work.tries += 1
+        try:
+            output: FirmwareOut = await gateway.run(agent="firmware", values=values(feedback), output_type=FirmwareOut, tools=[*session.tools(), code_reader(root, device), library_reader(root, device)], request_limit=40, **({"tier": tier} if tier else {}))
+        except SpendLimitReached as stop:  # a spending stop mid-task still leaves the record of why each attempt was refused
+            ledger.append(Actor.system("firmware"), "firmware.refused", device=device, scope=scope, saved=sorted(saved_paths), stopped=f"spending stop: {stop}",
+                          attempts=[{"problem": a["problem"], "details": [str(d)[:300] for d in a["details"][:8]]} for a in attempts])
+            raise
         merged, kept_problems = await asyncio.to_thread(merge_unchanged, root, device, output.files)
         output = output.model_copy(update={"files": merged})
         if kept_problems:
@@ -950,7 +1025,7 @@ async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, bo
         existing = [f["path"] for f in await asyncio.to_thread(scan_workspace, root, device) if not f["generated"]]
 
         def check(files: list[FileOut]) -> list[str]:
-            return documentation_problems(files) + citation_problems(files, known) + component_problems(files, component_names(ledger.state())) + layer_problems(output.plan, files, existing, pin_defines(ledger.state()) if "driver" in layers else {}, layers, lower_plan(ledger, device) if scope == "app" else None) + (frozen_problems(ledger, root, device, files) if "mid" in layers else []) + [p for f in files for p in devicefacts.typed_values(ledger.state(), f.path, "\n".join(b.code for b in f.blocks))]
+            return documentation_problems(files) + citation_problems(files, known) + component_problems(files, component_names(ledger.state())) + layer_problems(output.plan, files, existing, pin_defines(ledger.state()) if "driver" in layers else {}, layers, lower_plan(ledger, device)) + (frozen_problems(ledger, root, device, files) if "mid" in layers else []) + [p for f in files for p in devicefacts.typed_values(ledger.state(), f.path, "\n".join(b.code for b in f.blocks))]
 
         problems = await asyncio.to_thread(check, output.files)
         if problems:
@@ -986,14 +1061,25 @@ async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, bo
             ledger.append(Actor.system("firmware"), "firmware.generated", device=device, files=[f.path for f in output.files], ok=result["ok"], ran=result["ran"], plan=[m.model_dump() for m in output.plan], scope=scope, missing=output.missing if scope == "app" else [])
             if scope == "app" and result["ok"]:  # From now on the middleware headers are the frozen interface.
                 ledger.append(Actor.system("firmware"), "firmware.api_used", device=device, headers={p: code_hash(t) for p, t in mid_api(root, device).items()})
-            return {"written": [f.path for f in output.files], "build": result, "attempts": len(attempts), "pagesOpened": len(session.opened), "findingsSaved": len(session.saved)}
+            out = {"written": [f.path for f in output.files], "build": result, "attempts": len(attempts), "pagesOpened": len(session.opened), "findingsSaved": len(session.saved)}
+            from . import hosttests
+
+            loose = hosttests.unregistered(root, device, [f.path for f in output.files])
+            if loose:  # registering them is the writer's own department's one call, not a request to the other department
+                out["unregistered_tests"] = loose
+                out["next"] = "Register each new test with set_host_test (name, sources, defines), then run it with run_host_tests."
+            return out
         feedback = "The build failed. Return the complete corrected files.\n" + "\n".join(result["errors"])
     details = attempts[-1]["details"] if attempts else []
+    # Only successful writes used to be recorded, so nobody could see why 139 of 218 runs wrote nothing (2026-12-07).
+    stopped = stopped or work.stop_reason([a["details"] for a in attempts]) or f"{work.tries} attempts"
+    ledger.append(Actor.system("firmware"), "firmware.refused", device=device, scope=scope, saved=sorted(saved_paths), stopped=stopped,
+                  attempts=[{"problem": a["problem"], "details": [str(d)[:300] for d in a["details"][:8]]} for a in attempts])
     if saved_paths:  # part of the work passed and is saved: say what, and what's still to do
         result = await asyncio.to_thread(build, root, device)
         return {"written": sorted(saved_paths), "held_back": held_back or details, "build": result, "attempts": len(attempts), "pagesOpened": len(session.opened), "findingsSaved": len(session.saved),
                 "detail": "The blocks that passed are saved and built. The ones in held_back weren't saved: write them again with those problems fixed, marking the saved blocks unchanged."}
-    return {"written": [], "build": {"ok": False, "ran": True, "errors": details, "detail": "The code was refused three times by the checks listed in errors. This isn't a tool fault, so don't report a BUG: fix what the errors say and call again, or report BLOCKED with what you need."}, "attempts": len(attempts), "pagesOpened": len(session.opened), "findingsSaved": len(session.saved)}
+    return {"written": [], "build": {"ok": False, "ran": True, "errors": details, "detail": f"The code was refused {len(attempts)} times by the checks listed in errors, and the writer stopped: {stopped}. This isn't a tool fault, so don't report a BUG: fix what the errors say and call again, or report BLOCKED with what you need."}, "attempts": len(attempts), "pagesOpened": len(session.opened), "findingsSaved": len(session.saved)}
 
 
 class DescribeOut(BaseModel):

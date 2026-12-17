@@ -341,6 +341,21 @@ def _floating_load(board: Board, component: str) -> bool:
     return len(nets) >= 2 and len(drivers) == 1
 
 
+PASSIVE_REFDES = re.compile(r"^(R|C|L|D|F|FB|FH|SW|S|Y|TVS)\d+$", re.I)  # Standard designators for two-terminal passive parts
+
+
+def _two_terminal(board: Board, component: str) -> bool:
+    """A passive part (a resistor, capacitor, fuse, diode or switch by its standard designator) with at most two connected pins
+    per instance, such as the top resistor of a voltage divider. Its two terminals are its whole circuit, so it never needs a
+    ground of its own. A part without such a designator, such as a sensor, still does."""
+    pins: dict[str, set[str]] = {}
+    for net in board.nets:
+        for m in net["fields"]["members"]:
+            if m["component"] == component:
+                pins.setdefault(m.get("refdes") or "", set()).add(str(m.get("pin")))
+    return bool(pins) and all(PASSIVE_REFDES.match(ref) and len(p) <= 2 for ref, p in pins.items())
+
+
 def check_ground(board: Board) -> list[dict]:
     grounds = [n for n in board.nets if n["fields"]["kind"] == "ground"]
     if not board.nets:
@@ -349,7 +364,7 @@ def check_ground(board: Board) -> list[dict]:
         return [_result("Common ground", "fail", "No ground net is defined.", [])]
     on_ground = {m["component"] for n in grounds for m in n["fields"]["members"]}
     talking = {m["component"] for n in board.nets if n["fields"]["kind"] in ("signal", "i2c") for m in n["fields"]["members"] if m["role"] != "pullup"}
-    missing = sorted(c for c in talking - on_ground if not _floating_load(board, c))
+    missing = sorted(c for c in talking - on_ground if not _floating_load(board, c) and not _two_terminal(board, c))
     if missing:
         return [_result("Common ground", "fail", f"Not connected to ground: {', '.join(board.name(c) for c in missing)}.", missing)]
     if len(grounds) > 1:

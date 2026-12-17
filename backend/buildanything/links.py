@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from .schema import BaseModel, Field
 
 from . import debugging, interfaces as itf
 from .gateway import Gateway
@@ -124,9 +124,9 @@ def open_issue(ledger: Ledger, title: str, between: list[str], packet: str | Non
 
 class Advice(BaseModel):
     check: int = Field(description="Which check to work on, from 1 to 5")
-    possible: list[Cause] = Field(description="Most likely first")
-    ruled_out: list[Cause]
-    instruction: str = Field(description="One concrete test to run")
+    possible: list[Cause] = Field(description="Most likely first, judged from the first check that hasn't passed. wrong_address: an address, port or radio channel differs between the ends. firewall: computer network settings block it. weak_signal: frames lost intermittently at low signal. physical_fault: broken hardware, connector or power. antenna_placement: the antenna's position or surroundings. format_mismatch: the receiver refuses the bytes for type, version, size or checksum. rejected_by_device: received and understood, but not acted on. Messages that arrived with none refused rule out the format; every frame failing while settings differ points at the settings before signal")
+    ruled_out: list[Cause] = Field(description="Only causes the evidence excludes")
+    instruction: str = Field(description="One concrete test, never one already answered, preferring one a person can run or see quickly. Never running motors, arming or flight: those are a person's alone")
     look_for: str = Field(description="What will be seen, and what each result means")
     why_person: str = Field(description="Why a person is being asked, such as it being physical, or quicker to watch than to read logs")
 

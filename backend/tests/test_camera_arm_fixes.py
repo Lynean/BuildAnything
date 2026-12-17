@@ -188,3 +188,14 @@ def test_ac_neutral_at_zero_volts_not_flagged_outside_ac_operating_range(tmp_pat
 
 
 
+
+
+def test_to_buy_skips_battery_regulator_protection_and_wiring_envelopes(tmp_path: Path):
+    from buildanything import designneeds as dn
+
+    led = Ledger(tmp_path)
+    for number, role in [("2S 350 mAh LiPo pack", "Battery"), ("MP1584EN buck module", "5 V regulator"), ("Littelfuse 0297005", "Battery input fuse"), ("XT30 connectors and 24 AWG cable", "Wiring")]:
+        led.append(HUMAN, "record.confirmed", id=led.propose(HUMAN, "component", part_number=number, role=role, fills=role))
+    names = ["2S 350 mAh LiPo", "6 V 5 A buck converter", "Protection and power distribution assembly", "Wiring and connectors", "Shin bracket"]
+    bought = dn.to_buy(led.state(), [{"fields": {"number": f"M-{i}", "name": n, "process": "Bought"}} for i, n in enumerate(names)])
+    assert [n for n in names if n in bought] == ["Shin bracket"]

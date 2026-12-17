@@ -185,3 +185,52 @@ def test_electrical_list_nets_and_save_deliverable(tmp_path: Path):
     assert any(f["path"] == "electronics/deliverables/wiring_handoff.md" for f in idx["files"])
     read_back = deliverables.read(led, "electronics/deliverables/wiring_handoff.md")
     assert "U1.P0.26 -> U2.SDI" in read_back["text"]
+
+
+def test_electrical_proposes_explicit_nets_that_wait_for_the_person(tmp_path: Path):
+    """draft_connections takes no design input; Electrical needs to enter the nets it designed, pin by pin."""
+    import json as _json
+
+    led = Ledger(tmp_path)
+    human = Actor.human("owner")
+    led.append(human, "project.created", name="Duck", aim="Net entry test", scope="")
+    mcu = led.propose(Actor.agent("electrical"), "component", part_number="XIAO ESP32S3", role="MCU", fills="MCU", generic=False, datasheet_url="", category="microcontroller")
+    adapter = led.propose(Actor.agent("electrical"), "component", part_number="Servo Bus Adapter", role="bus", fills="bus", generic=False, datasheet_url="", category="module")
+    led.append(human, "record.confirmed", id=mcu)
+    tools = {getattr(t, "__name__", ""): t for t in hq._lead_tools(led, None, "Electrical", hq.Services(tmp_path))}  # type: ignore[arg-type]
+    members = [{"component": "XIAO ESP32S3", "pin": "D6", "role": "output"}, {"component": adapter, "pin": "RX", "role": "input"}]
+    first = tools["propose_net"]("SERVO_TX", "signal", _json.dumps(members), 3.3)
+    assert first["proposed"] and led.state().records[first["proposed"]]["status"] == "proposed"  # the person confirms it
+    again = tools["propose_net"]("SERVO_TX", "signal", _json.dumps(members), 3.3)
+    assert led.state().records[first["proposed"]]["status"] == "superseded" and again["proposed"] != first["proposed"]
+    led.append(human, "record.confirmed", id=again["proposed"])
+    assert tools["propose_net"]("SERVO_TX", "signal", _json.dumps(members), 3.3)["unchanged"] == again["proposed"]
+    changed = tools["propose_net"]("SERVO_TX", "signal", _json.dumps([*members, {"component": adapter, "pin": "RX2", "role": "input"}]), 3.3)
+    assert led.state().records[again["proposed"]]["status"] == "confirmed"  # the confirmed one keeps working until its replacement is confirmed
+    led.append(human, "record.confirmed", id=changed["proposed"])
+    assert led.state().records[again["proposed"]]["status"] == "superseded"
+    assert "No component" in tools["propose_net"]("X", "signal", _json.dumps([{"component": "nope", "pin": "1", "role": "io"}]), 3.3)["error"]
+    assert "needs" in tools["propose_net"]("VBUS", "power", _json.dumps(members))["error"] or "valid" in tools["propose_net"]("VBUS", "power", _json.dumps(members))["error"]
+
+
+def test_mechanical_can_inspect_a_render(tmp_path: Path):
+    """inspect_image used to fail on every call (Photo was never imported), which blocked Mechanical's visual review."""
+    import asyncio
+    import base64
+
+    led = Ledger(tmp_path)
+    led.append(Actor.human("owner"), "project.created", name="Duck", aim="Image tool test", scope="")
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+    (tmp_path / "renders").mkdir()
+    (tmp_path / "renders" / "leg.png").write_bytes(png)
+    seen = {}
+
+    class Vision:
+        async def run(self, *, agent, values, attachments=(), **kw):
+            seen.update(agent=agent, kinds=[type(a).__name__ for a in attachments])
+            return "Looks clean."
+
+    tools = {getattr(t, "__name__", ""): t for t in hq._lead_tools(led, Vision(), "Mechanical", hq.Services(tmp_path))}  # type: ignore[arg-type]
+    out = asyncio.run(tools["inspect_image"]("renders/leg.png"))
+    assert out == {"path": "renders/leg.png", "critique": "Looks clean."}
+    assert seen == {"agent": "vision_inspector", "kinds": ["Photo"]}

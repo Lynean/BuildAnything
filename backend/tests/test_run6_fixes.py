@@ -206,7 +206,8 @@ def test_agents_ask_all_their_questions_at_once_with_options(tmp_path):
     stored = hq.thread(led.events(), "Mechanical")[-1]["questions"]
     assert stored == [{"question": "Which caster?", "options": ["Ball caster", "Swivel wheel"]}, {"question": "Colour?", "options": ["Black", "White", "Red", "Blue"]}]
     assert "questions" in protocol.Report.model_fields
-    assert "all at once" in system_prompt(SPECS["concept"]) and "all together" in system_prompt(SPECS["lead_mechanical"])
+    from buildanything import agents as concept_agents
+    assert "all together" in concept_agents.ConceptOut.model_fields["questions"].description and "all together" in protocol.Report.model_fields["questions"].description  # rules live on the fields
 
 
 def test_the_concept_partner_sees_everything_the_person_said_however_long_the_chat(tmp_path):
@@ -340,7 +341,7 @@ def test_measurements_that_need_the_built_hardware_wait_for_build_instead_of_blo
     assert not hq.own_remaining(led.events(), "Electrical")  # nothing for Headquarters to chase before Build
     built = [t for d, t in gatereport._build_and_bring_up(led, led.state()) if d == "Electrical"]
     assert built and "Battery life" in built[0]  # at Build it becomes the department's work
-    assert "after_build" in system_prompt(SPECS["lead_electrical"])
+    assert "never makes a report PARTIAL or BLOCKED" in protocol.Report.model_fields["after_build"].description  # the rule lives on the field
 
 
 def test_a_save_extends_the_remembered_record_and_callers_still_get_their_own_copies(tmp_path):

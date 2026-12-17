@@ -62,16 +62,28 @@ class Library:
     def __init__(self, root: Path, state: ProjectState):
         self.root = root
         self.parts: dict[str, tuple[str, dict[str, Any]]] = {}
-        latest = documents.latest_docs(state)
+        # Every distinct document stays readable: two reference manuals of one part (a protocol and a command manual, say)
+        # are different documents, while a re-upload of the same file replaces the older copy.
+        latest: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for d in state.of_type("datasheet"):
+            if d["status"] == "rejected":
+                continue
+            origin = str(d["fields"].get("source_url") or d["fields"].get("filename") or d["fields"].get("file") or "")
+            latest[(d["fields"]["component"], documents.doc_kind(d), origin)] = d
         for component in state.of_type("component"):
             if component["status"] == "rejected":
                 continue
             number = component["fields"]["part_number"]
-            for (cid, kind), sheet in sorted(latest.items(), key=lambda item: item[0][1] != "datasheet"):
-                if cid == component["id"]:
-                    # The datasheet goes by the part number. Other documents add their kind, such as "NUCLEO-F401RE board user manual".
-                    name = number if kind == "datasheet" or number not in self.parts else f"{number} {documents.DOC_KINDS[kind]}"
-                    self.parts.setdefault(name, (component["id"], sheet))
+            for (cid, kind, _origin), sheet in sorted(latest.items(), key=lambda item: item[0][1] != "datasheet"):
+                if cid != component["id"]:
+                    continue
+                # The datasheet goes by the part number. Other documents add their kind, such as "NUCLEO-F401RE board user manual",
+                # and their own file name when the part has two of that kind.
+                name = number if kind == "datasheet" or number not in self.parts else f"{number} {documents.DOC_KINDS[kind]}"
+                if name in self.parts or (kind != "datasheet" and sum(1 for c, k, _o in latest if c == cid and k == kind) > 1):
+                    stem = Path(str(sheet["fields"].get("filename") or sheet["fields"]["file"])).stem.replace("-", " ").replace("_", " ")
+                    name = f"{number} {documents.DOC_KINDS[kind]} ({stem})"
+                self.parts.setdefault(name, (component["id"], sheet))
 
     def resolve(self, part: str) -> str | None:
         wanted = re.sub(r"[^A-Z0-9]", "", part.upper())
@@ -82,6 +94,11 @@ class Library:
             have = re.sub(r"[^A-Z0-9]", "", name.upper())
             if have == wanted or (len(have) >= 4 and (wanted.startswith(have) or have.startswith(wanted))):
                 return name
+        # A distinctive piece of the name, such as the chip "BNO085" in "Adafruit 4754 BNO085 9-DOF ...": one part's documents
+        # answer to it, the datasheet first; a piece that two parts share stays unresolved
+        hits = [name for name in self.parts if len(wanted) >= 4 and wanted in re.sub(r"[^A-Z0-9]", "", name.upper())]
+        if hits and len({self.parts[n][0] for n in hits}) == 1:
+            return min(hits, key=len)
         return None
 
     def path(self, name: str) -> Path:

@@ -10,6 +10,7 @@ the person every time.
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import json
 import re
@@ -19,10 +20,12 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from .schema import BaseModel, Field, field_validator
 
 from .ledger import Actor, Ledger, LedgerError
 
+
+WRITE_EXPIRES_DAYS = 7  # a write nobody decided in a week is stale: the model it targets has moved on
 CONN_ID = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 NAME = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*)\}")
@@ -516,6 +519,7 @@ class Store:
     # ---- changes wait for the person ----
 
     MAX_BATCH = 8
+    MAX_WAITING = 2  # waiting requests one department may have for one operation in one project
 
     def trusted(self, conn_id: str, operation: str, project: str, department: str) -> bool:
         """The person said this department may run this operation in this project without asking each time."""
@@ -549,6 +553,14 @@ class Store:
             if not params or len(params) > self.MAX_BATCH or not all(isinstance(p, dict) for p in params):
                 raise CloudError(f"A batch is a list of 1 to {self.MAX_BATCH} parameter objects, run in order.")
             params = {"batch": params}
+        if not self.trusted(conn_id, operation, project, department):
+            # Keep the person's queue short: agents re-sent near-identical requests while earlier ones were still waiting.
+            mine = [r for r in self.requests() if r["status"] == "waiting" and (r["id"], r["operation"], r.get("project"), r.get("department")) == (conn_id, operation, project, department)]
+            same = next((r for r in mine if r.get("params") == params), None)
+            if same:
+                return {"request": same["request"], "status": "waiting", "note": "The same request is already waiting for the person; it was not sent again."}
+            if len(mine) >= self.MAX_WAITING:
+                return {"status": "not_sent", "error": f"{len(mine)} of your {operation} requests are already waiting for the person ({', '.join(r['request'][:8] for r in mine)}). Wait for those decisions, or send your remaining steps together as one batch later, instead of adding more."}
         event = self.ledger.append(actor, "conn.write_requested", id=conn_id, operation=operation, params=params, why=why.strip()[:600], project=project, department=department)
         if self.trusted(conn_id, operation, project, department):
             result = await self._run_decided(event["id"], conn_id, operation, params, Actor.delegated("connections"), project, "Trusted by the person for this department.")
@@ -570,10 +582,13 @@ class Store:
             failed = next(((i, r) for i, r in enumerate(results) if not r.get("ok")), None)
             result = {"ok": failed is None, "status": results[-1].get("status"), "data": [r.get("data") for r in results],
                       "error": f"Step {failed[0] + 1} of {len(steps)}: {failed[1].get('error')}" if failed else None, "steps_run": len(results), "steps": len(steps)}
-        self.ledger.append(Actor.system("connections"), "conn.write_result", request=request_id, ok=result.get("ok"), status=result.get("status"), summary=json.dumps(result.get("data"), default=str)[:1500])
+        from . import evidence
+
+        self.ledger.append(Actor.system("connections"), "conn.write_result", versions=evidence.stamp(self.ledger), request=request_id, ok=result.get("ok"), status=result.get("status"), summary=json.dumps(result.get("data"), default=str)[:1500])
         return result
 
     def requests(self) -> list[dict[str, Any]]:
+        """Write requests, newest first. A waiting one expires (never runs) once it is WRITE_EXPIRES_DAYS old."""
         decided = {e["data"]["request"]: e for e in self.ledger.events() if e["kind"] == "conn.write_decided"}
         results = {e["data"].get("request"): e["data"] for e in self.ledger.events() if e["kind"] == "conn.write_result"}
         out = []
@@ -582,7 +597,12 @@ class Store:
                 d = decided.get(e["id"])
                 out.append({**e["data"], "request": e["id"], "by": e["actor"]["name"], "at": e["at"],
                             "status": "waiting" if not d else ("approved" if d["data"]["approved"] else "rejected"), "result": results.get(e["id"])})
-        return out[::-1]
+        out.reverse()
+        cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=WRITE_EXPIRES_DAYS)).isoformat()
+        for r in out:
+            if r["status"] == "waiting" and str(r.get("at", "")) < cutoff:
+                r["status"], r["expired"] = "expired", f"Older than {WRITE_EXPIRES_DAYS} days; the department asks again if it still needs it."
+        return out
 
     async def decide_write(self, request_id: str, approve: bool, reason: str, actor: Actor) -> dict[str, Any]:
         req = next((r for r in self.requests() if r["request"] == request_id), None)

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field
+from .schema import BaseModel, Field
 
 from .ledger import Actor, Ledger, LedgerError
 

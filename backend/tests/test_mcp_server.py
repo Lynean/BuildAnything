@@ -110,3 +110,41 @@ async def test_mcp_server_exposes_tools_resources_and_runs_autopilot(tmp_path):
 
         report_res = await client.read_resource(f"buildanything://project/{pid}/report/G2")
         assert "R1" in report_res[0].text
+
+        # list_projects returns a structured dict even when empty or populated
+        listed_projects = _payload(await client.call_tool("list_projects", {}))
+        assert listed_projects["count"] >= 1
+        assert any(p["id"] == pid for p in listed_projects["projects"])
+
+        # cobuilder_tool(deliverable) runs on the event loop and auto-triggers Mentor
+        import asyncio
+        from buildanything import mentor
+
+        deliv = _payload(
+            await client.call_tool(
+                "cobuilder_tool",
+                {
+                    "project_id": pid,
+                    "action": "deliverable",
+                    "params": {
+                        "department": "Software",
+                        "title": "BLE HID Prototype Brief",
+                        "summary": "Documented the initial BLE HID ring firmware packet format.",
+                        "files": [],
+                        "commit": False,
+                    },
+                },
+            )
+        )
+        assert deliv["ok"] is True
+        if mentor._BG_TASKS:
+            await asyncio.gather(*list(mentor._BG_TASKS), return_exceptions=True)
+        msum = _payload(await client.call_tool("buildanything_mentor", {"project_id": pid, "action": "summary"}))
+        assert any(n["triggerEventId"] == deliv["eventId"] for n in msum["notes"])
+
+        # advance_project supports background=True without blocking or raising
+        bg = _payload(await client.call_tool("advance_project", {"project_id": pid, "max_steps": 1, "background": True}))
+        assert bg["status"] in ("started", "running") and bg["projectId"] == pid
+        # Collecting via a normal advance_project call finishes cleanly
+        fin = _payload(await client.call_tool("advance_project", {"project_id": pid, "max_steps": 1, "timeout_s": 10.0}))
+        assert "stepsExecuted" in fin or fin.get("status") == "running"

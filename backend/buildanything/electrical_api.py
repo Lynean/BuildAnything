@@ -8,9 +8,12 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+try:
+    from fastapi import Body, FastAPI, HTTPException, Request
+    from fastapi.responses import FileResponse
+except ImportError:
+    pass  # only the web routes in register() use these; the connection checks above them work without
+from .schema import BaseModel, Field
 
 from . import circuits, compat, datasheets, debugging, designneeds, devicefacts, documents, firmware, flashing, links, page_memory, software
 from .gateway import Gateway
@@ -27,22 +30,22 @@ class ComponentIn(BaseModel):
 class Member(BaseModel):
     component: str
     pin: str
-    role: Literal["power_in", "power_out", "gnd", "input", "output", "io", "pullup"]
-    refdes: str | None = None
+    role: Literal["power_in", "power_out", "gnd", "input", "output", "io", "pullup"] = Field(description="power_out for whatever supplies a power net, power_in for its loads")
+    refdes: str | None = Field(None, description="A distinct one per physical instance (C1, C2, R1, SW1) when one BOM component is used several times, so separate instances are never taken for shorted pins")
     current_ma: float | None = None
     address: str | None = None
-    is_controller: bool = False
+    is_controller: bool = Field(False, description="True for the microcontroller on an I2C net")
 
 
 class NetIn(BaseModel):
     name: str
     kind: Literal["power", "ground", "signal", "i2c"]
-    nominal_v: float | None = None
+    nominal_v: float | None = Field(None, description="The net's voltage. A separate net per supply voltage")
     members: list[Member]
 
 
 class DesignOut(BaseModel):
-    nets: list[NetIn] = Field(description="The complete connection list")
+    nets: list[NetIn] = Field(description="The complete connection list, using only the listed components and their IDs and real pin names from each part's standard pinout. Wiring the person stated in scope uses exactly their pins, written their way, even if no datasheet confirms it (doubts go in notes). Include a net for anything built into a development board that the project uses, such as a user button, an LED or the USB serial pins. Never invent a component")
     notes: list[str] = Field(default_factory=list, description="Anything missing that a person must supply")
 
 
@@ -135,21 +138,39 @@ async def design_connections(led: Ledger, gateway: Gateway) -> dict[str, Any]:
     if not parts:
         return {"created": 0, "problems": ["Ask the person to confirm the components first."], "notes": []}
     known = {p["id"] for p in parts}
+    confirmed = {n["fields"]["name"]: n for n in state.of_type("net", "confirmed")}
+    agreed = [{k: n["fields"].get(k) for k in ("name", "kind", "nominal_v", "members")} for n in confirmed.values()]
     feedback = ""
     for _attempt in range(2):
-        output: DesignOut = await gateway.run(agent="electrical_design", values={"aim": state.meta.get("aim"), "scope": state.meta.get("scope"), "components": parts, "limits": firmware.limits_text(state), "feedback": feedback}, output_type=DesignOut)
+        output: DesignOut = await gateway.run(agent="electrical_design", values={"aim": state.meta.get("aim"), "scope": state.meta.get("scope"), "components": parts, "limits": firmware.limits_text(state), "confirmed": agreed or "None yet.", "feedback": feedback}, output_type=DesignOut)
         problems = net_problems(output, known)
         if not problems:
             break
         feedback = "\n".join(problems)
     else:
         return {"created": 0, "problems": problems, "notes": []}
-    for old in state.of_type("net"):  # A new draft replaces the whole list, and a person confirms it again.
-        if old["status"] in ("proposed", "confirmed"):
-            led.append(Actor.system("electrical"), "record.superseded", id=old["id"])
+    # A redraft never drops agreed wiring: unchanged confirmed nets stay as they are, a changed one is proposed as its
+    # replacement and only takes over once a person confirms it, and confirmed nets the draft left out are kept.
+    for old in state.of_type("net", "proposed"):
+        led.append(Actor.system("electrical"), "record.superseded", id=old["id"])
+    created, unchanged = 0, 0
     for net in output.nets:
-        led.propose(Actor.agent("electrical"), "net", **net.model_dump())
-    return {"created": len(output.nets), "problems": [], "notes": output.notes}
+        fields = net.model_dump()
+        old = confirmed.get(net.name)
+        if old and _same_net(old["fields"], fields):
+            unchanged += 1
+            continue
+        led.propose(Actor.agent("electrical"), "net", **fields, **({"replaces": old["id"]} if old else {}))
+        created += 1
+    drafted = {n.name for n in output.nets}
+    kept = sorted(name for name in confirmed if name not in drafted)
+    notes = list(output.notes) + ([f"Kept confirmed nets the draft left out: {', '.join(kept)}. To remove one, raise a change request." ] if kept else [])
+    return {"created": created, "unchanged": unchanged, "kept": kept, "problems": [], "notes": notes}
+
+
+def _same_net(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    pins = lambda f: sorted((m.get("component"), str(m.get("pin")), m.get("refdes") or "", m.get("role")) for m in f.get("members") or [])
+    return old.get("kind") == new.get("kind") and old.get("nominal_v") == new.get("nominal_v") and pins(old) == pins(new)
 
 
 def register(app: FastAPI, get_ledger: Callable[[str], Ledger], get_gateway: Callable[[Ledger], Gateway], guarded: Callable[..., Any], backups: Path) -> None:

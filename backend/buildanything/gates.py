@@ -419,8 +419,10 @@ def approve(ledger: Ledger, gate: str, actor: Actor) -> None:
     ledger._authorize(actor, "gate.approved", {})
     page = gatereport.report(ledger, gate).replace("**Ready for your approval.**", f"**Approved by {actor.name}.**", 1)
     extra = {"advisory_notes": problems, "gate_profile": profile} if problems else {"gate_profile": profile}
-    ledger.append(actor, "gate.approved", gate=gate, findings=closed_findings(state), report=page, **extra)
+    ev = ledger.append(actor, "gate.approved", gate=gate, findings=closed_findings(state), report=page, **extra)
     folder = ledger.root / "reports"
     folder.mkdir(exist_ok=True)
     name = re.sub(r"[^A-Za-z0-9-]+", "-", stage(gate, state)).strip("-") or gate
     (folder / f"Stage-{order(state).index(gate) + 1}-{name}.md").write_text(page, encoding="utf-8", newline="\n")
+    from . import mentor
+    mentor.schedule_for_event(ledger, ev["id"])

@@ -1,3 +1,30 @@
+# BuildAnything skill
+
+The skill edition runs inside Codex, Claude Code, or another host that loads `SKILL.md`. The host supplies reasoning and optional subagents; the skill uses local files and engineering tools. It needs no BuildAnything server, model API key, or nested CLI agent.
+
+The skill is one package: its instructions and the engine that keeps project records. It needs Python 3.11 or newer and nothing else installed.
+
+```text
+python skills/package.py --install                        # Claude Code and Codex on this computer
+python skills/package.py --zip buildanything-skill.zip    # one file for another computer
+```
+
+On another computer, unzip it into the host's skill folder and start a fresh session:
+
+- Codex: `~/.codex/skills/`
+- Claude Code: `~/.claude/skills/`
+- Other hosts: load the skill entrypoint or install the folder using that host's skill mechanism.
+
+Example: **Use $buildanything to design a USB clap lamp; stop at a sourced concept proposal.**
+
+Project records live in the BuildAnything engine: `cobuilder plan` files requirements and tests, `cobuilder verify` runs a check against named files, and `tests summary` shows what is proven. It needs no model API key or running server. Run it from any folder with `python <skill>/scripts/engine.py <command>`; `view <id>` opens a small read-only page of the project's state. The engine in the package is copied from `backend/buildanything`, so edit it there and install again.
+
+The host maintains requirements, coordinates disciplines, builds deliverables, explains decisions, and records actual verification evidence. Projects made with the application continue in the same record; see [working with the engine](skills/buildanything/references/existing-projects.md).
+
+The Mission Control application below is now an optional viewer over the same records. Its internal agent paths still use model APIs; the skill never runs them. Existing application source and project data are preserved.
+
+---
+
 <div align="center">
 
 # BuildAnything

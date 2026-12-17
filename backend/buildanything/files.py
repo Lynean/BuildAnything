@@ -13,9 +13,10 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from defusedxml import ElementTree as SafeET
-from defusedxml import minidom as safe_minidom
+from .extras import later
 
+SafeET = later("defusedxml.ElementTree")
+safe_minidom = later("defusedxml.minidom")
 MAX_ENTRIES = 2000
 MAX_TEXT = 1_000_000  # bytes shown as text; bigger files are described, not sent
 MAX_IMAGE = 8_000_000

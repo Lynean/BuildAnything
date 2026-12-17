@@ -229,6 +229,20 @@ def test_imported_drivers_and_middleware_count_as_planned(tmp_path):
     assert not [p for p in fw.layer_problems([app], files, [], {}, ("app",), plan) if "isn't a mid module" in p]
 
 
+def test_a_partial_firmware_write_keeps_the_other_planned_modules(tmp_path):
+    led = Ledger(tmp_path)
+    base = tmp_path / "firmware" / "bot" / "src"
+    (base / "mid").mkdir(parents=True)
+    for name in ("battery", "servo", "gone"):
+        (base / "mid" / f"{name}.h").write_text("#pragma once\n", encoding="utf-8")
+    (base / "mid" / "gone.h").unlink()
+    mod = lambda name, purpose: {"layer": "mid", "name": name, "purpose": purpose, "functions": []}
+    led.append(Actor.agent("firmware"), "firmware.generated", device="bot", scope="lower", plan=[mod("battery", "old"), mod("servo", "old"), mod("gone", "old")])
+    led.append(Actor.agent("firmware"), "firmware.generated", device="bot", scope="lower", plan=[mod("servo", "new")])
+    plan = {m.name: m.purpose for m in fw.lower_plan(led, "bot")}
+    assert plan == {"battery": "old", "servo": "new"}
+
+
 def test_a_datasheet_with_a_simplified_schematic_stays_a_datasheet():
     from buildanything import documents
     page = "DRV5055 Ratiometric Linear Hall-Effect Sensor\n1 Features\n... Simplified Schematic ... Typical Application Schematic"

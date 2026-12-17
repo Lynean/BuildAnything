@@ -262,6 +262,18 @@ def register(app: FastAPI, root: Path, get_ledger: Callable[[str], Ledger], get_
         traceability.record_result(led, test_id, value, _text(body, "outcome"), _text(body, "evidence"), Actor.human())
         return traceability.view(led)
 
+    @app.post("/api/projects/{project_id}/tests/{test_id}/rewrite")
+    def tests_rewrite(project_id: str, test_id: str) -> dict[str, Any]:
+        led = get_ledger(project_id)
+        traceability.rewrite_test(led, test_id, Actor.human())
+        return traceability.view(led)
+
+    @app.post("/api/projects/{project_id}/tests/{test_id}/keep")
+    def tests_keep(project_id: str, test_id: str) -> dict[str, Any]:
+        led = get_ledger(project_id)
+        traceability.keep_test(led, test_id, Actor.human())
+        return traceability.view(led)
+
     @app.post("/api/projects/{project_id}/tests/proposals/{proposal_id}/accept")
     def tests_accept_proposal(project_id: str, proposal_id: str) -> dict[str, Any]:
         """Only a person records results: accepting a department's proposed result records it as theirs, with its files."""

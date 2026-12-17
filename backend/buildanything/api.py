@@ -6,6 +6,7 @@ from . import autopilot, engine, files, services as reception, shape, skills as 
 import base64
 
 import asyncio
+import time
 import json
 import os
 import re
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException
-from pydantic import BaseModel
+from .schema import BaseModel
 
 from . import bench_api, ci, protocol, designneeds, agent_specs, agents, connectors as conn, debugging, electrical_api, gates, mechanical, headquarters as hq, phase3_api, procurement, providers as prov, sync_api, workspace
 from .citations import ArxivIndex, PaperIndex
@@ -122,6 +123,10 @@ def with_git(project_id: str, path: Path, state: ProjectState) -> dict[str, Any]
     return {**serialize(project_id, state, Ledger(path)), "git": workspace.status(path)}
 
 
+WATCH_SECONDS = 20.0  # how often the server looks for ledger writes made outside it
+RESUME_SECONDS = 3600.0  # projects written this recently pick up again when Mission Control starts
+
+
 def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, papers: PaperIndex | None = None, prices: dict[str, Price] | None = None, secrets: prov.SecretStore | None = None, lister: prov.ModelLister | None = None, autorun: bool = False) -> FastAPI:
     app = FastAPI(title="BuildAnything")
     secret_store = secrets or prov.KeyringStore()
@@ -192,12 +197,66 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
 
         async def check() -> None:
             try:
+                await asyncio.to_thread(hq.autoconfirm_sweep, led)
                 if await asyncio.to_thread(hq.next_action, led) is not None and not (running.get(project_id) and not running[project_id].done()):
-                    running[project_id] = asyncio.create_task(hq.advance(led, gateway(led), services, lambda work: guarded(project_id, work)))
+                    running[project_id] = asyncio.create_task(hq.advance(led, gateway(led), services, lambda work: guarded(project_id, work), who="Mission Control"))
             finally:
                 checking.discard(project_id)
 
         asyncio.create_task(check())
+
+    seen_ledgers: dict[str, float] = {}
+
+    def recently_active(now: float) -> list[str]:
+        """Projects written in the last RESUME_SECONDS. A restart cuts off their work, and nothing would wake Headquarters
+        again until someone clicked in the UI; older projects stay quiet so a restart never starts spending on them."""
+        out = []
+        for events in root.glob("*/ledger/events.jsonl"):
+            pid = events.parent.parent.name
+            try:
+                if not pid.startswith("_") and now - events.stat().st_mtime < RESUME_SECONDS:
+                    out.append(pid)
+            except OSError:
+                continue
+        return out
+
+    def changed_projects() -> list[str]:
+        """Projects whose ledger file changed since the last look (writes from the CLI, MCP or another process)."""
+        found = []
+        for events in root.glob("*/ledger/events.jsonl"):
+            pid = events.parent.parent.name
+            if pid.startswith("_"):
+                continue
+            try:
+                stamp = events.stat().st_mtime
+            except OSError:
+                continue
+            if seen_ledgers.get(pid) != stamp:
+                if pid in seen_ledgers:
+                    found.append(pid)
+                seen_ledgers[pid] = stamp
+        return found
+
+    @app.on_event("startup")
+    async def watch_outside_writes() -> None:
+        """Headquarters wakes on requests to this server; work recorded by the CLI or MCP server goes straight to the ledger,
+        so a light watcher also wakes it when a ledger file changes. Without it, that work waited until someone opened the UI."""
+        if not autorun:
+            return
+
+        async def loop() -> None:
+            await asyncio.to_thread(changed_projects)
+            for pid in await asyncio.to_thread(recently_active, time.time()):
+                kick(pid)  # picks up work a restart cut off; a paused project has no next step, so it stays put
+            while True:
+                await asyncio.sleep(WATCH_SECONDS)
+                try:
+                    for pid in await asyncio.to_thread(changed_projects):
+                        kick(pid)
+                except Exception:  # noqa: BLE001 - the watcher must keep running
+                    pass
+
+        asyncio.create_task(loop())
 
     def current_label(led: Ledger, project_id: str) -> str | None:
         task = running.get(project_id)
@@ -278,6 +337,35 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
         led = ledger(project_id)
         led.append(Actor.human(), "hq.send_now")
         return output(project_id, led)
+
+    @app.get("/api/engine/ping")
+    def engine_ping() -> dict[str, Any]:
+        """Lets an MCP server started earlier find this Mission Control and run on its (newer) code."""
+        import os as _os
+
+        return {"root": str(Path(eng.root).resolve()), "pid": _os.getpid()}
+
+    @app.post("/api/engine/call")
+    async def engine_call(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Runs one public engine call for an MCP server (see engine_proxy). Only the forwarded methods are allowed."""
+        import inspect as _inspect
+
+        from . import engine_proxy
+
+        method = str(body.get("method", ""))
+        if method not in engine_proxy.FORWARDED or not hasattr(eng, method):
+            return {"ok": False, "error": f"{method!r} isn't an engine call this endpoint runs."}
+        args, kwargs = list(body.get("args") or []), dict(body.get("kwargs") or {})
+        try:
+            result = getattr(eng, method)(*args, **kwargs)
+            if _inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:  # noqa: BLE001 - the MCP side re-raises it as an EngineError with this message
+            return {"ok": False, "error": str(getattr(exc, "detail", "") or exc) or type(exc).__name__}
+        project = kwargs.get("project_id") or (args[0] if args and isinstance(args[0], str) else None)
+        if project and re.fullmatch(r"[a-z0-9-]{1,80}", str(project)) and (root / str(project)).is_dir():
+            kick(str(project))
+        return json.loads(json.dumps({"ok": True, "result": result}, default=str))
 
     @app.post("/api/projects/{project_id}/hq/hold")
     def hq_hold(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -412,8 +500,10 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
     @app.post("/api/projects/{project_id}/departments/{department}/command")
     def department_command(project_id: str, department: str, body: dict[str, Any] = Body(...)) -> dict[str, bool]:
         kind, reason = str(body.get("type", "")), str(body.get("reason", "")).strip()
-        if department not in hq.DEPARTMENTS or kind not in ("HOLD", "RESUME", "RECHECK"):
-            raise HTTPException(400, "Choose HOLD, RESUME or RECHECK for a department.")
+        if department not in hq.DEPARTMENTS or kind not in ("HOLD", "RESUME", "RECHECK", "TASK"):
+            raise HTTPException(400, "Choose HOLD, RESUME, RECHECK or TASK for a department.")
+        if kind == "TASK" and len(reason) < 3:
+            raise HTTPException(400, "Write the instruction for the department.")
         ledger(project_id).append(Actor.human(), "command.person", department=department, type=kind, reason=reason)
         return {"ok": True}
 
@@ -1337,22 +1427,93 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
 
     @app.get("/api/projects/{project_id}/workflow")
     async def workflow_get_route(project_id: str, limit: int = 80) -> dict[str, Any]:
-        wf_data = eng.workflow_action(project_id, "get", {"limit": limit}, actor="human")
-        status = eng.status_snapshot(project_id)
-        pending = eng.list_pending_records(project_id)
-        conns = await eng.connections_action(project_id, "list", {})
         from . import cobuilder, mcp_bridges, mentor
 
+        def heavy() -> dict[str, Any]:
+            # Status and the gate report take seconds on a long project: worked out in a thread, not on the event loop.
+            return {
+                **eng.workflow_action(project_id, "get", {"limit": limit}, actor="human"),
+                "status": eng.status_snapshot(project_id),
+                "pending": eng.list_pending_records(project_id),
+                "cobuilder": cobuilder.summary(ledger(project_id)),
+                "mentor": mentor.summary(ledger(project_id)),
+                "bridges": mcp_bridges.listing(app_ledger),
+            }
+
+        data = await asyncio.to_thread(heavy)
+        conns = await eng.connections_action(project_id, "list", {})
         return {
-            **wf_data,
-            "status": status,
-            "pending": pending,
-            "cobuilder": cobuilder.summary(ledger(project_id)),
-            "mentor": mentor.summary(ledger(project_id)),
-            "bridges": mcp_bridges.listing(app_ledger),
+            **data,
             "connections": conns["connections"],
             "trusts": conns["trusts"],
         }
+
+    # ---- Your actions: everything waiting on the person, in one inbox ----
+
+    @app.get("/api/projects/{project_id}/inbox")
+    def inbox_get(project_id: str) -> dict[str, Any]:
+        """Every decision only the person can make for this project, gathered from status, requests, tests and settings,
+        so none of them depends on a screen that may not exist."""
+        from . import changes as changes_mod, firmware as fw_mod, software as sw_mod, traceability
+
+        led = ledger(project_id)
+        status = eng.status_snapshot(project_id)
+        programs = [{"device": d, "run_allowed": sw_mod.autotest_allowed(led, d), "kind": "simulation" if d == hq.SIM_DEVICE else "program"}
+                    for d in fw_mod.devices(led.root) if fw_mod.is_computer(led.root, d)]
+        tests = traceability.view(led)
+        writes = [{k: r.get(k) for k in ("request", "id", "operation", "params", "why", "department", "at")}
+                  for r in cloud_store.requests() if r.get("status") == "waiting" and r.get("project") == project_id]
+        acks = [{"packet": name, "consumer": c, "version": f"{e['major']}.{e['minor']}", "producer": e["packet"].get("producer"),
+                 "changes": (e.get("history") or [{}])[-1].get("changes", []) if e.get("history") else []}
+                for name, e in led.state().packets.items() for c in e["packet"]["consumers"] if c not in e["acks"]]
+        return {
+            "blockers": status.get("blockers", []),
+            "needs": status.get("needs", []),
+            "questions": status.get("openQuestions", []),
+            "writes": writes,
+            "programs": programs,
+            "testsNeedingApproval": (tests.get("counts") or {}).get("needs_approval", 0),
+            "acks": acks,
+            "changes": [{k: c.get(k) for k in ("id", "number", "title", "why", "kind", "details", "by", "at")} | {"review": c.get("review")}
+                        for c in changes_mod.view(led) if c.get("status") == "open"],
+        }
+
+    @app.post("/api/projects/{project_id}/inbox/ack")
+    def inbox_ack(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Only a person confirms that a device accepts the current version of a message it receives."""
+        from . import interfaces as itf
+
+        try:
+            itf.acknowledge(ledger(project_id), str(body.get("packet", "")), str(body.get("consumer", "")), Actor.human())
+        except itf.InterfaceError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        kick(project_id)
+        return inbox_get(project_id)
+
+    @app.post("/api/projects/{project_id}/inbox/autotest")
+    async def inbox_autotest(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Only a person lets the app run a program's code and tests on this computer."""
+        return await eng.software_action(project_id, "set_autotest", {"device": str(body.get("device", "")), "allowed": body.get("allowed") is True}, actor="human")
+
+    @app.get("/api/projects/{project_id}/inbox/tests")
+    def inbox_tests(project_id: str) -> dict[str, Any]:
+        from . import traceability
+
+        return traceability.view(ledger(project_id))
+
+    @app.post("/api/projects/{project_id}/inbox/tests/approve")
+    def inbox_tests_approve(project_id: str) -> dict[str, Any]:
+        eng.tests_action(project_id, "approve_all", {}, actor="human")
+        return inbox_get(project_id)
+
+    @app.post("/api/projects/{project_id}/inbox/answers")
+    def inbox_answers(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        answers = [{"request_id": str(a.get("request_id", "")), "answer": str(a.get("answer", ""))} for a in body.get("answers") or [] if str(a.get("answer", "")).strip()]
+        if not answers:
+            raise HTTPException(400, "Write an answer first.")
+        eng.answer_questions(project_id, answers, actor="human")
+        kick(project_id)
+        return inbox_get(project_id)
 
     @app.post("/api/projects/{project_id}/workflow/policy")
     def workflow_policy_route(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -1378,12 +1539,12 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
         return eng.cobuilder_action(project_id, "summary", {"limit": limit}, actor="human")
 
     @app.post("/api/projects/{project_id}/cobuilder/log")
-    def cobuilder_log_route(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    async def cobuilder_log_route(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         who = str(body.get("actor", "external_ai"))
         return eng.cobuilder_action(project_id, "log", body, actor=who)
 
     @app.post("/api/projects/{project_id}/cobuilder/verify")
-    def cobuilder_verify_route(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    async def cobuilder_verify_route(project_id: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         who = str(body.get("actor", "external_ai"))
         return eng.cobuilder_action(project_id, "verify", body, actor=who)
 
@@ -1412,24 +1573,31 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
 
         led = ledger(project_id)
 
+        def stamp(book: Ledger) -> bytes:
+            return book._key() if book.path.exists() else b""
+
+        def build_payload() -> dict[str, Any]:
+            return {
+                "eventCount": len(led.events()),
+                "appEventCount": len(app_ledger.events()),
+                "status": eng.status_snapshot(project_id),
+                "policy": wf.project_policy(led, app_ledger),
+                "cobuilder": cobuilder.summary(led),
+                "mentor": mentor.summary(led),
+                "activity": wf.recent_activity(led, app_ledger, limit=40),
+                "agentCalls": wf.agent_calls(led, limit=60),
+            }
+
         async def gen():
-            last_sig = ""
+            # The change check uses the ledgers' cheap fingerprints, and the update is built in a worker thread: building it
+            # on the event loop (once per open tab, every 1.5 s) froze the whole server while departments were busy.
+            last_sig = b""
             ticks = 0
             while True:
-                p_evs = led.events()
-                a_evs = app_ledger.events()
-                sig = f"{len(p_evs)}:{len(a_evs)}"
+                sig = await asyncio.to_thread(lambda: stamp(led) + b"|" + stamp(app_ledger))
                 if sig != last_sig:
                     last_sig = sig
-                    payload = {
-                        "eventCount": len(p_evs),
-                        "appEventCount": len(a_evs),
-                        "status": eng.status_snapshot(project_id),
-                        "policy": wf.project_policy(led, app_ledger),
-                        "cobuilder": cobuilder.summary(led),
-                        "mentor": mentor.summary(led),
-                        "activity": wf.recent_activity(led, app_ledger, limit=40),
-                    }
+                    payload = await asyncio.to_thread(build_payload)
                     yield f"event: update\ndata: {json.dumps(payload, default=str)}\n\n"
                 else:
                     yield ": keepalive\n\n"
@@ -1451,7 +1619,7 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
         index_file = ui_dir / "index.html"
         if not index_file.is_file():
             return HTMLResponse("<h1>BuildAnything API</h1><p>Open <a href='/docs'>/docs</a>.</p>")
-        return HTMLResponse(index_file.read_text(encoding="utf-8"))
+        return HTMLResponse(index_file.read_text(encoding="utf-8"), headers={"Cache-Control": "no-cache"})
 
     @app.get("/ui/{asset_name}")
     def gui_asset(asset_name: str):
@@ -1461,7 +1629,8 @@ def create_app(root: Path = DATA_ROOT, provider: ModelProvider | None = None, pa
         target = ui_dir / clean
         if not target.is_file() or target.parent != ui_dir:
             raise HTTPException(404, "UI asset not found.")
-        return FileResponse(target)
+        # no-cache: the browser keeps its copy but checks it is current on every load, so a fixed script is never stuck behind a stale one
+        return FileResponse(target, headers={"Cache-Control": "no-cache"})
 
     @app.get("/api/connectors")
     def connectors() -> dict[str, Any]:

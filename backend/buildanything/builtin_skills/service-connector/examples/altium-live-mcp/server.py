@@ -214,6 +214,8 @@ def _generate_schematic_delphi(
         "    Pin.Name := PName;",
         "    Pin.ShowName := True;",
         "    Pin.ShowDesignator := True;",
+        "    Pin.OwnerPartId := C.CurrentPartID;",
+        "    Pin.OwnerPartDisplayMode := C.DisplayMode;",
         "    C.AddSchObject(Pin);",
         "    SchServer.RobotManager.SendMessage(C.I_ObjectAddress, c_BroadCast, SCHM_PrimitiveRegistration, Pin.I_ObjectAddress);",
         "End;",
@@ -270,6 +272,7 @@ def _generate_schematic_delphi(
         "    Doc        : IServerDocument;",
         "    SchDoc     : ISch_Document;",
         "    Comp       : ISch_Component;",
+        "    SchImp     : ISch_Implementation;",
         "    Rect       : ISch_Rectangle;",
         "    TitleLbl   : ISch_Label;",
         "    StepName   : String;",
@@ -290,7 +293,7 @@ def _generate_schematic_delphi(
         "        End;",
         "        Client.StartServer('SCH');",
         "        StepName := 'create_doc';",
-        "        Doc := Client.OpenNewDocument('SCH', 'HoloSylva_MainPCB', OutPath, False);",
+        "        Doc := Client.OpenNewDocument('SCH', 'Signet_MainSch', OutPath, False);",
         "        If Doc = Nil Then Doc := Client.CreateNewDocumentFromDocumentKind('SCH');",
         "        If Doc = Nil Then",
         "        Begin",
@@ -334,6 +337,8 @@ def _generate_schematic_delphi(
         lines.extend([
             f"        StepName := 'comp_{des}';",
             "        Comp := SchServer.SchObjectFactory(eSchComponent, eCreate_Default);",
+            "        Comp.CurrentPartID := 1;",
+            "        Comp.DisplayMode := 0;",
             f"        Comp.Location := Point(MilsToCoord({x}), MilsToCoord({y}));",
             f"        Comp.LibReference := '{mpn or comment or des}';",
             f"        Comp.ComponentDescription := '{desc or comment}';",
@@ -347,14 +352,22 @@ def _generate_schematic_delphi(
             "        Rect.Color := $00000080;",
             "        Rect.AreaColor := $00B0FFFF;",
             "        Rect.IsSolid := True;",
-            "        Rect.LineWidth := eSmall;",
+            "        Rect.LineWidth := eMedium;",
+            "        Rect.OwnerPartId := Comp.CurrentPartID;",
+            "        Rect.OwnerPartDisplayMode := Comp.DisplayMode;",
             "        Comp.AddSchObject(Rect);",
             "        SchServer.RobotManager.SendMessage(Comp.I_ObjectAddress, c_BroadCast, SCHM_PrimitiveRegistration, Rect.I_ObjectAddress);",
         ])
         if mpn:
             lines.append(f"        _SchAddParam(Comp, 'MPN', '{mpn}', {x}, {y - 220}, False);")
         if fp:
-            lines.append(f"        _SchAddParam(Comp, 'Footprint', '{fp}', {x}, {y - 300}, False);")
+            lines.extend([
+                f"        _SchAddParam(Comp, 'Footprint', '{fp}', {x}, {y - 300}, False);",
+                "        SchImp := Comp.AddSchImplementation;",
+                f"        SchImp.ModelName := '{fp}';",
+                "        SchImp.ModelType := 'PCBLIB';",
+                "        SchImp.IsCurrent := True;",
+            ])
 
         wire_cmds: list[str] = []
         for idx, p in enumerate(left_pins):

@@ -8,9 +8,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
-import httpx
+from .extras import later
 
 from .ledger import Actor, Ledger, LedgerError, ProjectState
+
+httpx = later("httpx")
 
 
 DEFAULT_CURRENCY = "SGD"
@@ -145,12 +147,14 @@ def accept_warning(ledger: Ledger, message: str, reason: str, actor: Actor) -> N
 _EE_ENVELOPE_GROUPS = (
     re.compile(r"\b(servos?|motors?|actuators?)\b", re.I),
     re.compile(r"\b(control\s+electronics|microcontroller|mcu|controller|electronics\s+board)\b", re.I),
-    re.compile(r"\b(power\s+supply|power\s+interface|dc\s+supply|ac-?dc|battery|batteries)\b", re.I),
+    re.compile(r"\b(power\s+supply|power\s+interface|dc\s+supply|ac-?dc|battery|batteries|li-?po|li-?ion|lifepo4|18650)\b", re.I),
+    re.compile(r"\b(regulators?|buck|boost|dc-?dc|converters?|u?bec|ldo)\b", re.I),
+    re.compile(r"\b(fuses?|e-?fuse|protection|power\s+distribution|circuit\s+breaker)\b", re.I),
     re.compile(r"\b(enclosure)\b", re.I),
     re.compile(r"\b(camera(\s+module)?|webcam)\b", re.I),
     re.compile(r"\b(power\s+switch|cutoff\s+switch|e-?stop|fuse\s+holder)\b", re.I),
     re.compile(r"\b(imu|inertial|accelerometer|gyroscope|thermistor|temperature\s+sensor|tof|time[- ]of[- ]flight)\b", re.I),
-    re.compile(r"\b(usb[- ]?c|receptacle|connector|header|pogo)\b", re.I),
+    re.compile(r"\b(usb[- ]?c|receptacles?|connectors?|headers?|pogo|wiring|wires?|cables?|harness(es)?)\b", re.I),
     re.compile(r"\b(tactile|push[- ]?button|switches?)\b", re.I),
     re.compile(r"\b(ble|bluetooth|wi-?fi|rf|radio)\s+module\b", re.I),
 )
@@ -229,6 +233,22 @@ def line_total(price: dict[str, Any] | None, in_currency: str) -> float | None:
 def estimated_total(state: ProjectState, parts: list[dict[str, Any]], in_currency: str) -> float:
     known = prices(state)
     return round(sum(line_total(known.get(_key(i)), in_currency) or 0.0 for i in set(to_buy(state, parts))), 2)
+
+
+def money_view(ledger: Ledger, state: ProjectState, parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """The parts budget counts only what's still to buy; what the person already owns is shown beside it, so both
+    numbers are on one line instead of being confused with each other."""
+    from . import mechanical
+
+    currency_code = currency(ledger)
+    budget = mechanical.rollup(ledger, state)["budget"]
+    owned = sorted({c["fields"]["part_number"] for c in state.of_type("component", "confirmed") if c["fields"].get("owned")}
+                   | {p["fields"]["name"] for p in parts if is_owned(p)})
+    to_buy_total = estimated_total(state, parts, currency_code)
+    owned_cost = budget.get("owned_cost")
+    return {"currency": currency_code, "toBuyTotal": to_buy_total, "partsBudget": budget.get("cost"), "ownedParts": owned,
+            "ownedCost": owned_cost, "allIn": round(to_buy_total + (owned_cost or 0.0), 2),
+            "note": "partsBudget covers only what's still to buy; ownedCost is what you already paid (set it with set_budget kind owned_cost)."}
 
 
 def assembly_plan(state: ProjectState) -> dict[str, list[str]]:

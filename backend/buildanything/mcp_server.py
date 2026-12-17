@@ -7,6 +7,7 @@ Or via streamable HTTP:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any, Literal
@@ -14,12 +15,65 @@ from typing import Any, Literal
 from fastmcp import FastMCP
 
 from . import autopilot
-from .engine import BuildAnythingEngine, DATA_ROOT
+from .engine import BuildAnythingEngine, DATA_ROOT, EngineError
+
+PERSON_NAMES = {"human", "owner", "person", "user", "gui", "cli"}
+STAYS_PAUSED = "The person paused this project, so only they can resume it, in Mission Control or their own terminal. Ask them."
+
+
+def _caller(name: str | None) -> str:
+    """Whoever calls through MCP is an AI client, whatever name it gives, so it can't write with the person's authority."""
+    text = (name or "").strip()
+    return "ai" if not text or text.lower() in PERSON_NAMES else text
+
+
+_STATUS_KEEP = ("currentGate", "currentStage", "paused", "nextAction", "spentUsd", "limitUsd", "pendingCounts", "running")
+
+
+def slim_status(status: Any) -> Any:
+    """Action results carried the whole project status (about 4 KB) on every call, which fills a coding agent's context.
+    They now carry a summary; get_project_status still returns everything."""
+    if not isinstance(status, dict) or "blockers" not in status:
+        return status
+    blockers = status.get("blockers") or []
+    return {**{k: status.get(k) for k in _STATUS_KEEP if k in status}, "blockerCount": len(blockers), "blockers": blockers[:3],
+            "openQuestionCount": len(status.get("openQuestions") or []), "more": "Call get_project_status for the full status."}
+
+
+class _SlimResults:
+    """Wraps the engine so any result's embedded 'status' is summarised. status_snapshot itself is left whole."""
+
+    def __init__(self, eng: Any) -> None:
+        self._eng = eng
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._eng, name)
+        if not callable(target) or name == "status_snapshot":
+            return target
+
+        def trim(result: Any) -> Any:
+            if isinstance(result, dict) and isinstance(result.get("status"), dict):
+                return {**result, "status": slim_status(result["status"])}
+            return result
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if isinstance(kwargs.get("params"), dict):
+                from .engine import agent_params
+
+                kwargs["params"] = agent_params(kwargs["params"])
+            out = target(*args, **kwargs)
+            if asyncio.iscoroutine(out):
+                async def later() -> Any:
+                    return trim(await out)
+                return later()
+            return trim(out)
+        return call
 
 
 def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
     """Create a FastMCP instance bound to a BuildAnythingEngine."""
-    eng = engine or BuildAnythingEngine(DATA_ROOT)
+    raw = engine or BuildAnythingEngine(DATA_ROOT)
+    eng = _SlimResults(raw)
     mcp = FastMCP(
         name="BuildAnything",
         instructions=(
@@ -35,9 +89,10 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
     # ---- Project lifecycle & orchestration ----
 
     @mcp.tool
-    def list_projects(include_disconnected: bool = False) -> list[dict[str, Any]]:
+    def list_projects(include_disconnected: bool = False) -> dict[str, Any]:
         """List all BuildAnything projects with their current gate, approved gates, and AI spend."""
-        return eng.list_projects(include_disconnected=include_disconnected)
+        items = eng.list_projects(include_disconnected=include_disconnected)
+        return {"projects": items, "count": len(items)}
 
     @mcp.tool
     def create_project(
@@ -48,7 +103,7 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Create a new engineering project and return its initial status snapshot."""
-        return eng.create_project(name=name, aim=aim, scope=scope, limit_usd=limit_usd, actor=actor)
+        return eng.create_project(name=name, aim=aim, scope=scope, limit_usd=limit_usd, actor=_caller(actor))
 
     @mcp.tool
     def get_project_status(project_id: str) -> dict[str, Any]:
@@ -63,14 +118,61 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         """List individual proposed records with IDs, summaries, verified flags, and fields so you can selectively confirm or reject them."""
         return eng.list_pending_records(project_id, record_types=record_types)
 
+    _advance_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
+
     @mcp.tool
     async def advance_project(
         project_id: str,
         max_steps: int = 24,
         immediate: bool = True,
+        timeout_s: float = 120.0,
+        background: bool = False,
+        max_usd: float | None = None,
     ) -> dict[str, Any]:
-        """Run Headquarters and parallel department agents synchronously until the next decision or idle (skips the 60s office-hours wait by default)."""
-        return await eng.advance_project(project_id, max_steps=max_steps, immediate=immediate)
+        """Run Headquarters and parallel department agents until the next decision or idle.
+
+        Only one driver runs a project: if Mission Control is already driving it, this waits for that run and
+        reports it (drove=false, driver=...) instead of starting a second one. max_usd caps this round's AI spend:
+        once reached, running jobs finish and nothing new starts.
+
+        If execution exceeds timeout_s (default 120s, safely under MCP 3-minute limits) or
+        background=True is passed, the run continues cleanly in the background instead of
+        aborting; call get_project_status or advance_project again to collect the result.
+        """
+        task = _advance_tasks.get(project_id)
+        if task is None or task.done():
+            task = asyncio.create_task(
+                eng.advance_project(project_id, max_steps=max_steps, immediate=immediate, max_usd=max_usd)
+            )
+            _advance_tasks[project_id] = task
+            task.add_done_callback(
+                lambda t, pid=project_id: _advance_tasks.pop(pid, None)
+                if _advance_tasks.get(pid) is t
+                else None
+            )
+            started_new = True
+        else:
+            started_new = False
+
+        if background:
+            return {
+                "status": "started" if started_new else "running",
+                "projectId": project_id,
+                "snapshot": eng.status_snapshot(project_id),
+            }
+
+        wait_cap = max(0.05, float(timeout_s)) if timeout_s is not None else None
+        done, _ = await asyncio.wait({task}, timeout=wait_cap)
+        if task in done:
+            return task.result()
+        return {
+            "status": "running",
+            "timedOutWait": True,
+            "waitedSeconds": wait_cap,
+            "projectId": project_id,
+            "message": "Advance is still running in the background. Call get_project_status or advance_project again to wait for completion.",
+            "snapshot": eng.status_snapshot(project_id),
+        }
 
     @mcp.tool
     async def run_autopilot(
@@ -122,9 +224,9 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
             cost_currency=cost_currency,
             mass_budget_g=mass_budget_g,
             auto_close_asks=auto_close_asks,
-            actor=actor,
+            actor=_caller(actor),
         )
-        return await autopilot.run_project(eng, project_id, policy)
+        return await autopilot.run_project(raw, project_id, policy)
 
     @mcp.tool
     async def create_and_run_project(
@@ -143,7 +245,7 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "autopilot",
     ) -> dict[str, Any]:
         """One-shot tool: create a new project and immediately run Autopilot up to target_gate (default G4 / Check)."""
-        created = eng.create_project(name=name, aim=aim, scope=scope, limit_usd=limit_usd, actor=actor)
+        created = eng.create_project(name=name, aim=aim, scope=scope, limit_usd=limit_usd, actor=_caller(actor))
         policy = autopilot.AutopilotPolicy(
             target_gate=target_gate,
             max_spend_usd=limit_usd,
@@ -154,9 +256,9 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
             cost_currency=cost_currency,
             mass_budget_g=mass_budget_g,
             auto_confirm_unverified=auto_confirm_unverified,
-            actor=actor,
+            actor=_caller(actor),
         )
-        return await autopilot.run_project(eng, created["id"], policy)
+        return await autopilot.run_project(raw, created["id"], policy)
 
     # ---- Concept, batch approvals, findings, questions, gates ----
 
@@ -173,7 +275,7 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Approve the current concept draft (optionally overriding team departments or gate plan) and pass G0."""
-        return eng.approve_concept(project_id, team=team, gate_plan=gates, actor=actor)
+        return eng.approve_concept(project_id, team=team, gate_plan=gates, actor=_caller(actor))
 
     @mcp.tool
     def confirm_records(
@@ -189,13 +291,13 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
             ids=ids,
             record_types=record_types,
             only_verified=only_verified,
-            actor=actor,
+            actor=_caller(actor),
         )
 
     @mcp.tool
     def reject_records(project_id: str, ids: list[str], actor: str = "ai") -> dict[str, Any]:
         """Batch-reject proposed records by ID."""
-        return eng.reject_records(project_id, ids=ids, actor=actor)
+        return eng.reject_records(project_id, ids=ids, actor=_caller(actor))
 
     @mcp.tool
     def retire_records(
@@ -206,7 +308,7 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Retire/supersede obsolete confirmed or proposed records (e.g., components or parts removed by an approved Change Request) while keeping them in the audit log."""
-        return eng.retire_records(project_id, ids=ids, reason=reason, change_id=change_id, actor=actor)
+        return eng.retire_records(project_id, ids=ids, reason=reason, change_id=change_id, actor=_caller(actor))
 
     @mcp.tool
     def decide_findings(
@@ -215,7 +317,7 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Batch-decide Independent Verifier findings. Each item: {id, decision: 'fix'|'fixed'|'accept'|'later'|'dismiss', reason}."""
-        return eng.decide_findings(project_id, decisions=decisions, actor=actor)
+        return eng.decide_findings(project_id, decisions=decisions, actor=_caller(actor))
 
     @mcp.tool
     def answer_questions(
@@ -224,12 +326,12 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Batch-answer open department questions ({request_id, answer}) or clarify vague requirements ({requirement_key, answer})."""
-        return eng.answer_questions(project_id, answers=answers, actor=actor)
+        return eng.answer_questions(project_id, answers=answers, actor=_caller(actor))
 
     @mcp.tool
-    def approve_gate(project_id: str, gate: str | None = None, actor: str = "ai") -> dict[str, Any]:
+    async def approve_gate(project_id: str, gate: str | None = None, actor: str = "ai") -> dict[str, Any]:
         """Approve the current (or specified) stage gate once all blockers are resolved."""
-        return eng.approve_gate(project_id, gate=gate, actor=actor)
+        return eng.approve_gate(project_id, gate=gate, actor=_caller(actor))
 
     @mcp.tool
     def get_gate_report(project_id: str, gate: str | None = None) -> dict[str, Any]:
@@ -256,7 +358,7 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
             note=note,
             accept_proposal=accept_proposal,
             reject_reason=reject_reason,
-            actor=actor,
+            actor=_caller(actor),
         )
 
     # ---- Department & engineering tools ----
@@ -279,18 +381,18 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
             command_type=command_type,
             max_turns=max_turns,
             tier=tier,
-            actor=actor,
+            actor=_caller(actor),
         )
 
     @mcp.tool
     def mechanical_tool(
         project_id: str,
-        action: Literal["summary", "add_part", "revise_part", "waive_cad", "close_check", "check_clearance", "create_release"],
+        action: Literal["summary", "add_part", "revise_part", "waive_cad", "link_cad", "close_check", "check_clearance", "create_release"],
         params: dict[str, Any] | None = None,
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Inspect or update Mechanical parts, revisions, CAD waivers, clearance checks, and fabrication releases."""
-        return eng.mechanical_action(project_id, action=action, params=params, actor=actor)
+        return eng.mechanical_action(project_id, action=action, params=params, actor=_caller(actor))
 
     @mcp.tool
     async def electrical_tool(
@@ -320,7 +422,7 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Inspect or update Electrical components, datasheets (including URL/file attachment), limits, facts, circuit nets (upsert_net/merge_nets with refdes), wire packets (raw/checksum), and compatibility warnings."""
-        return await eng.electrical_action(project_id, action=action, params=params, actor=actor)
+        return await eng.electrical_action(project_id, action=action, params=params, actor=_caller(actor))
 
     @mcp.tool
     async def software_tool(
@@ -330,7 +432,7 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Inspect Software/Simulation devices, wire packets, and simulation runs; build/check code; run tests (with optional test_filter) or bench; and toggle autotest."""
-        return await eng.software_action(project_id, action=action, params=params, actor=actor)
+        return await eng.software_action(project_id, action=action, params=params, actor=_caller(actor))
 
     @mcp.tool
     def procurement_tool(
@@ -340,27 +442,44 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Inspect BOM prices/orders, set cost or mass budget, log orders, or mark deliveries arrived."""
-        return eng.procurement_action(project_id, action=action, params=params, actor=actor)
+        return eng.procurement_action(project_id, action=action, params=params, actor=_caller(actor))
 
     @mcp.tool
     def changes_tool(
         project_id: str,
-        action: Literal["list", "propose", "approve", "reject", "reopen"],
+        action: Literal["list", "propose", "review", "approve", "reject", "reopen"],
         params: dict[str, Any] | None = None,
         actor: str = "ai",
     ) -> dict[str, Any]:
         """List, propose, approve, reject, or reopen Change Requests."""
-        return eng.changes_action(project_id, action=action, params=params, actor=actor)
+        return eng.changes_action(project_id, action=action, params=params, actor=_caller(actor))
 
     @mcp.tool
     def tests_tool(
         project_id: str,
-        action: Literal["summary", "approve_all", "accept_proposal", "dismiss_proposal", "record_result", "clarify"],
+        action: Literal["summary", "approve_all", "accept_proposal", "dismiss_proposal", "record_result", "clarify", "propose_result", "blocked", "set_proof", "to_review", "review", "rewrite_test", "keep_test"],
         params: dict[str, Any] | None = None,
         actor: str = "ai",
     ) -> dict[str, Any]:
-        """Inspect requirements traceability and tests, approve tests, accept/dismiss proposed results, record physical test results, or clarify vague requirements."""
-        return eng.tests_action(project_id, action=action, params=params, actor=actor)
+        """Inspect requirements traceability and tests, approve tests, accept/dismiss proposed results, record physical test results, or clarify vague requirements.
+        propose_result: {"test_key", "value" or "outcome", "evidence", "evidence_events": [ledger event ids of tool output]}: records itself under
+        advisory/rapid when the cited tool output shows the result, otherwise waits for the person.
+        blocked: {"test_key", "reason"} when a test couldn't run. set_proof: {"key", "proof_needed"} states or raises the proof a requirement needs.
+        review: {"test_key", "by", "model", "same_vendor", "verdict": no_issue|issues, "notes"} records what someone other than the author found."""
+        return eng.tests_action(project_id, action=action, params=params, actor=_caller(actor))
+
+    @mcp.tool
+    async def inbox_tool(
+        project_id: str,
+        action: Literal["list", "decide"] = "list",
+        params: dict[str, Any] | None = None,
+        actor: str = "ai",
+    ) -> dict[str, Any]:
+        """Everything waiting for a person in one list: proposed records, undecided findings, open questions, connection
+        writes, department tool requests and message acknowledgements. Each item has an id, a kind and its allowed decisions.
+        list: params {"kinds": [...]} optional. decide: params {"decisions": [{"id": ..., "decision": approve|reject|fix|accept|later|dismiss|answer|close,
+        "answer" or "reason": ...}]}. Returns per-item results and what is left."""
+        return await eng.inbox_action(project_id, action=action, params=params, actor=_caller(actor))
 
     # ---- Files & control ----
 
@@ -382,7 +501,9 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Control project execution: pause/resume, retry failed step, change spend limit, waive research, commit/handoff, close tool asks, set scope/shape, add/remove departments, disconnect, or check AI provider key status."""
-        return eng.control_project(project_id, action=action, params=params, actor=actor)
+        if action == "resume":
+            raise EngineError(STAYS_PAUSED)
+        return eng.control_project(project_id, action=action, params=params, actor=_caller(actor))
 
     @mcp.tool
     async def connections_tool(
@@ -392,7 +513,7 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Manage external API/MCP connections (such as Fusion MCP, Altium, Blender, Figma): list connections (with auth_fields & missing_keys), configure keys, approve/reject/remove connections, inspect or approve/reject queued write requests, call operations, or grant per-project trust."""
-        return await eng.connections_action(project_id=project_id, action=action, params=params, actor=actor)
+        return await eng.connections_action(project_id=project_id, action=action, params=params, actor=_caller(actor))
 
     @mcp.tool
     async def external_service_tool(
@@ -409,7 +530,7 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Inspect, draft, auto-connect (when policy allows & checks pass), toggle auto-connect policy, approve, reject, or revoke custom local FastMCP app bridges."""
-        return await eng.bridges_action(action=action, params=params, actor=actor)
+        return await eng.bridges_action(action=action, params=params, actor=_caller(actor))
 
     @mcp.tool
     def workflow_tool(
@@ -419,17 +540,19 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "ai",
     ) -> dict[str, Any]:
         """Inspect or author project workflow directives, gate profile (rapid/advisory/strict), builder mode (hybrid/external_ai/internal_agents), autonomy policy, and live activity feed. Human directives carry highest authority and cannot be overwritten by agents."""
-        return eng.workflow_action(project_id, action=action, params=params, actor=actor)
+        if action == "set_policy" and (params or {}).get("paused") is not None and not (params or {})["paused"]:
+            raise EngineError(STAYS_PAUSED)
+        return eng.workflow_action(project_id, action=action, params=params, actor=_caller(actor))
 
     @mcp.tool
-    def cobuilder_tool(
+    async def cobuilder_tool(
         project_id: str,
-        action: Literal["context", "summary", "log", "deliverable", "verify"],
+        action: Literal["context", "summary", "plan", "log", "deliverable", "verify"],
         params: dict[str, Any] | None = None,
         actor: str = "external_ai",
     ) -> dict[str, Any]:
-        """First-class External-AI Co-Builder loop inside BuildAnything: read active locked human directives & pause state (context), log work steps or register deliverables into the ledger & Mission Control GUI (log / deliverable), run deterministic workspace verification checks (verify), or inspect co-builder history (summary)."""
-        return eng.cobuilder_action(project_id, action=action, params=params, actor=actor)
+        """First-class External-AI Co-Builder loop inside BuildAnything: read active locked human directives & pause state (context), file requirements and the tests that prove them with no model call (plan), log work steps or register deliverables into the ledger & Mission Control GUI (log / deliverable), run deterministic workspace verification checks (verify), or inspect co-builder history (summary)."""
+        return eng.cobuilder_action(project_id, action=action, params=params, actor=_caller(actor))
 
     @mcp.tool(name="buildanything_mentor")
     async def mentor_tool(
@@ -439,7 +562,7 @@ def create_mcp(engine: BuildAnythingEngine | None = None) -> FastMCP:
         actor: str = "external_ai",
     ) -> dict[str, Any]:
         """Parallel read-only Mentor agent: explain what a department built and why (explain / record), answer interactive follow-up questions (ask), inspect Mentor notes (summary), or configure depth/auto-explain (config)."""
-        return await eng.mentor_action(project_id, action=action, params=params, actor=actor)
+        return await eng.mentor_action(project_id, action=action, params=params, actor=_caller(actor))
 
     # ---- MCP Resources ----
 
@@ -468,8 +591,11 @@ def run_mcp(
     root: Path | None = None,
 ) -> None:
     """Start the BuildAnything MCP server."""
-    eng = BuildAnythingEngine(root or DATA_ROOT)
-    mcp = create_mcp(eng)
+    from .engine_proxy import ForwardingEngine
+
+    # Calls go to Mission Control when it runs on the same data folder, so app fixes reach this long-lived process.
+    eng = ForwardingEngine(BuildAnythingEngine(root or DATA_ROOT))
+    mcp = create_mcp(eng)  # type: ignore[arg-type]
     if transport == "streamable-http":
         mcp.run(transport="streamable-http", host=host, port=port, show_banner=False)
     else:

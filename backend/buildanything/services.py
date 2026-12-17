@@ -331,7 +331,7 @@ def plan(service: str, project_root: Path | None, packages: list[str] | None) ->
         uv = shutil.which("uv")
         steps = []
         if python is None:
-            steps.append([uv, "venv", str(project_root / ".venv")] if uv else [sys.executable, "-m", "venv", str(project_root / ".venv")])
+            steps.append([uv, "venv", "--seed", str(project_root / ".venv")] if uv else [sys.executable, "-m", "venv", str(project_root / ".venv")])
         target = project_root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         steps.append([uv, "pip", "install", "--python", str(target), *packages] if uv else [str(target), "-m", "pip", "install", *packages])
         return {"service": service, "title": f"Install {', '.join(packages)} into this project's Python environment", "steps": steps, "project": project_root.name, "packages": packages}
@@ -430,6 +430,9 @@ class Installs:
 
 # ---- What departments ask for when no tool provides it ----
 
+ASK_EXPIRES_DAYS = 14  # a request nobody answered in two weeks drops off; the department asks again if it still needs the tool
+
+
 def ask(app_ledger: Ledger, project: str, department: str, capability: str, why: str) -> str:
     if len(why.strip()) < 12:
         return "Say what you need the tool to do, specifically."
@@ -457,7 +460,11 @@ def asks(app_ledger: Ledger, project: str = "") -> list[dict[str, Any]]:
     """Open requests to the Service agents, the given project's first. They're requests, not approvals: each closes when a
     Service agent answers it, its department later finishes the job, or the person closes it."""
     closed = {e["data"]["id"] for e in app_ledger.events() if e["kind"] in ("service.ask_closed", "service.ask_answered")}
-    out = [{**e["data"], "id": e["id"], "at": e["at"]} for e in app_ledger.events() if e["kind"] == "service.asked" and e["id"] not in closed]
+    import datetime as _dt
+
+    cutoff = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=ASK_EXPIRES_DAYS)).isoformat()  # unanswered this long: stale
+    out = [{**e["data"], "id": e["id"], "at": e["at"]} for e in app_ledger.events()
+           if e["kind"] == "service.asked" and e["id"] not in closed and str(e["at"]) >= cutoff]
     return sorted(out, key=lambda a: a["project"] != project) if project else out
 
 

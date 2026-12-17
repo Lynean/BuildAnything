@@ -2,22 +2,28 @@
 from __future__ import annotations
 
 import io
+import logging
 import ipaddress
 import re
+import shutil
 import socket
+import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 from html.parser import HTMLParser
 
-from defusedxml import ElementTree as ET
-from pypdf import PdfReader
+from .extras import later
 
+ET = later("defusedxml.ElementTree")
+pypdf = later("pypdf")
 NS = {"a": "http://www.w3.org/2005/Atom"}
 
 
@@ -116,7 +122,29 @@ class _Text(HTMLParser):
             self.out.append(data)
 
 
-def fetch_page(url: str, limit: int = 8_000_000) -> tuple[str, str]:
+def pdf_text(raw: bytes, columns: bool = False) -> str:
+    """A PDF's text, from pypdf or, where that isn't installed, the pdftotext program.
+
+    With columns, pypdf's text comes first as laid out on the page, so a table's numbers stay under their headings,
+    then a form feed and the plain text. pdftotext can move numbers to another row, so its text is never laid out."""
+    from .extras import MissingLibrary
+
+    try:
+        pages = pypdf.PdfReader(io.BytesIO(raw)).pages[:60]
+        logging.getLogger("pypdf").setLevel(logging.ERROR)  # it warns about every page with rotated text
+        plain = " ".join((page.extract_text() or "") for page in pages)
+        return "\n".join((page.extract_text(extraction_mode="layout") or "") for page in pages).replace("\f", "\n") + "\f" + plain if columns else plain
+    except MissingLibrary:
+        tool = shutil.which("pdftotext")
+        if not tool:
+            raise
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "in.pdf").write_bytes(raw)
+            subprocess.run([tool, "-l", "60", "-enc", "UTF-8", "in.pdf", "out.txt"], cwd=tmp, check=True, capture_output=True, timeout=60)
+            return (Path(tmp) / "out.txt").read_text(encoding="utf-8", errors="replace")
+
+
+def fetch_page(url: str, limit: int = 8_000_000, columns: bool = False) -> tuple[str, str]:
     """The title and readable text of a public page or PDF. Addresses on this computer or a private network are refused."""
     if not _public_host(url):
         raise PageError("Only public web addresses can be opened.")
@@ -128,8 +156,7 @@ def fetch_page(url: str, limit: int = 8_000_000) -> tuple[str, str]:
         kind = response.headers.get_content_type()
         charset = response.headers.get_content_charset() or "utf-8"
     if raw[:5] == b"%PDF-" or kind == "application/pdf":
-        reader = PdfReader(io.BytesIO(raw))
-        return (url.rsplit("/", 1)[-1], " ".join((page.extract_text() or "") for page in reader.pages[:60]))
+        return (url.rsplit("/", 1)[-1], pdf_text(raw, columns))
     parser = _Text()
     parser.feed(raw.decode(charset, errors="replace"))
     found = re.search(r"<title[^>]*>(.*?)</title>", raw.decode(charset, errors="replace"), re.I | re.S)

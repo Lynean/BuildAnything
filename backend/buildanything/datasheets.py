@@ -6,11 +6,18 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
-from pypdf import PdfReader, PdfWriter
+from .schema import BaseModel, Field
+from .extras import later
 
 from .gateway import Gateway, PdfPage
 from .ledger import Actor, Ledger
+
+pypdf = later("pypdf")
+
+
+def PdfReader(source: Any) -> Any:  # noqa: N802
+    return pypdf.PdfReader(source)
+
 
 Kind = Literal[
     "abs_max_supply_v", "op_supply_v", "abs_max_input_v", "vih_min_v", "vil_max_v", "voh_min_v", "vol_max_v",
@@ -205,7 +212,7 @@ def protocol_pages(texts: list[str], limit: int = 6, min_hits: int = 3) -> list[
 
 def one_page_pdf(path: Path, index: int) -> bytes:
     reader = PdfReader(str(path))
-    writer = PdfWriter()
+    writer = pypdf.PdfWriter()
     writer.add_page(reader.pages[index])
     buffer = io.BytesIO()
     writer.write(buffer)
@@ -231,10 +238,19 @@ def part_matches(part_number: str, texts: list[str]) -> bool:
             candidate = _squash("".join(pieces[:end]))
             if len(candidate) >= 5 and any(c.isdigit() for c in candidate) and candidate in whole:
                 return True
+    # A series datasheet names the family, not the full order code: CRCW0603 covers Vishay CRCW060310K0FKEA.
+    words = [_squash(w) for w in re.findall(r"[A-Za-z0-9.-]+", part_number)]
     for token in re.findall(r"[A-Z0-9-]{4,}", " ".join(texts[:6]).upper()):
         family = _squash(token)
-        if len(family) >= 5 and any(c.isdigit() for c in family) and part.startswith(family):
+        if len(family) >= 5 and any(c.isdigit() for c in family) and any(w.startswith(family) for w in [part, *words]):
             return True
+    # A short family (ST4, LM7) is too common alone; with the maker named in both, it is the series sheet: E-Switch ST4SP2DT1S1.
+    brands = {_squash(w) for w in re.findall(r"[A-Za-z][A-Za-z-]{3,}", part_number) if not any(c.isdigit() for c in w)}
+    if any(b and len(b) >= 4 and b in whole for b in brands):
+        for token in re.findall(r"\b[A-Z]{1,3}[0-9]{1,2}\b", " ".join(texts[:6]).upper()):
+            family = _squash(token)
+            if len(family) >= 3 and any(w.startswith(family) and len(w) > len(family) for w in words):
+                return True
     return False
 
 
@@ -247,10 +263,28 @@ class Row(BaseModel):
     unit: str | None
     conditions: str | None
     addresses: list[str] = []
+    applies_to: Literal["this_part", "whole_series"] = Field("this_part", description="whole_series for a range that spans a series' variants (such as rated voltage 6.3 V to 100 V across the family); this_part for a value that holds for the given part number")
+
+
+_FAMILY_WORDS = re.compile(r"\b(series|family|available|offered|selection|lineup|variants?)\b", re.I)
+_RANGE_WORD = re.compile(r"\brange\b", re.I)
+_NATURAL_RANGES = {"op_supply_v", "op_temp_c", "reg_vin_v", "reg_vout_v", "battery_v"}  # ranges by nature, for one part
+
+
+def series_range(row: Row) -> bool:
+    """A row that spans a family's variants, not this part's rating: the reader said so, or the label names the family
+    (or a range on a kind that isn't a range by nature) and gives both ends without a typical value: 6.3 V to 100 V.
+    Checks must not use it as this part's limit."""
+    if row.applies_to == "whole_series":
+        return True
+    if row.min is None or row.max is None or row.typ is not None:
+        return False
+    text = f"{row.label} {row.conditions or ''}"
+    return bool(_FAMILY_WORDS.search(text)) or (bool(_RANGE_WORD.search(text)) and row.kind not in _NATURAL_RANGES)
 
 
 class Extraction(BaseModel):
-    rows: list[Row]
+    rows: list[Row] = Field(description="One limit per row, each value in its own column. Only values printed on the page, never inferred: null if unsure. Skip formula-based limits such as VCC + 0.5")
 
 
 _UNIT_FACTOR = {"nv": 1e-9, "uv": 1e-6, "µv": 1e-6, "mv": 1e-3, "v": 1, "kv": 1e3, "ua": 1e-3, "µa": 1e-3, "na": 1e-6, "ma": 1, "a": 1e3}
@@ -281,8 +315,24 @@ def value_on_page(row: Row, page_text: str) -> bool:
     numbers = [v for v in (row.min, row.typ, row.max) if v is not None]
     if not numbers:
         return bool(row.addresses)
-    digits = re.findall(r"\d+(?:\.\d+)?", _norm(page_text))
-    return all(_number_forms(n) & set(digits) for n in numbers)
+    text = _norm(page_text)
+    digits = set(re.findall(r"\d+(?:\.\d+)?", text))
+    # The same value printed in another unit ("1000 mA" read from "1.0A") counts only when that unit follows the number.
+    unit = (row.unit or "").strip().lower().replace("μ", "µ")
+    family = ("v", "mv", "kv", "µv", "uv") if unit in ("v", "mv", "kv", "µv", "uv") else ("a", "ma", "ua", "µa") if unit in ("a", "ma", "ua", "µa") else ()
+    with_unit = {(m.group(1), m.group(2).lower().replace("μ", "µ")) for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(kv|mv|µv|uv|v|ma|µa|ua|a)(?![a-z])", text, re.I)}
+
+    def shown(n: float) -> bool:
+        if _number_forms(n) & digits:
+            return True
+        for other in family:
+            if other != unit and unit in _UNIT_FACTOR and other in _UNIT_FACTOR:
+                converted = n * _UNIT_FACTOR[unit] / _UNIT_FACTOR[other]
+                if any((form, other) in with_unit for form in _number_forms(round(converted, 9))):
+                    return True
+        return False
+
+    return all(shown(n) for n in numbers)
 
 
 async def extract_component(ledger: Ledger, gateway: Gateway, component_id: str, datasheet: dict[str, Any], path: Path) -> dict[str, Any]:
@@ -294,10 +344,21 @@ async def extract_component(ledger: Ledger, gateway: Gateway, component_id: str,
         ledger.append(Actor.system("datasheet"), "datasheet.read", component=component_id, created=0)
         return {"pages": [], "created": 0, "problem": "No limits tables were found. This PDF may be a scan."}
     actor = Actor.agent("datasheet")
-    created, unverified = 0, 0
+    created, unverified, skipped, series = 0, 0, 0, 0
+    # A limit already held for this part (same kind and values) isn't stored again when a datasheet is read twice.
+    held = {(f["kind"], f.get("min"), f.get("typ"), f.get("max")) for r in ledger.state().of_type("parameter") if r["status"] in ("proposed", "confirmed") for f in [r["fields"]] if f.get("component") == component_id}
     for index in pages:
         output: Extraction = await gateway.run(agent="datasheet", values={"part": ledger.state().records.get(component_id, {}).get("fields", {}).get("part_number", component_id), "page": f"Page {index + 1}"}, output_type=Extraction, request_limit=3, attachments=[PdfPage(await asyncio.to_thread(one_page_pdf, path, index))])
         for row in output.rows:
+            values = tuple(to_canonical(row.kind, v, row.unit) for v in (row.min, row.typ, row.max))
+            # A row with no number (such as "tolerance: ±5 %; ±1 %" for a whole family) can't be checked by code, so it isn't a limit.
+            if all(v is None for v in values) and not row.addresses or (row.kind, *values) in held:
+                skipped += 1
+                continue
+            if series_range(row):
+                series += 1
+                continue
+            held.add((row.kind, *values))
             on_page = value_on_page(row, texts[index])
             unverified += 0 if on_page else 1
             ledger.propose(
@@ -308,7 +369,7 @@ async def extract_component(ledger: Ledger, gateway: Gateway, component_id: str,
             )
             created += 1
     ledger.append(Actor.system("datasheet"), "datasheet.read", component=component_id, created=created)
-    return {"pages": [p + 1 for p in pages], "created": created, "unverified": unverified, "problem": None}
+    return {"pages": [p + 1 for p in pages], "created": created, "unverified": unverified, "skipped": skipped, "seriesRanges": series, "problem": None}
 
 
 MAX_PDF_BYTES = 40 * 1024 * 1024

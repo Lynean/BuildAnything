@@ -138,6 +138,9 @@ class Stream : public Print {
 class HardwareSerial : public Stream {
  public:
   explicit HardwareSerial(int port) : port_(port) {}
+  // STM32duino style: HardwareSerial Serial2(PA3, PA2); takes the next free UART (1-3) on the bench.
+  HardwareSerial(uint32_t rx, uint32_t tx) : port_(next_port()) { (void)rx; (void)tx; }
+  static int next_port() { static int n = 0; n = n % 3 + 1; return n; }
   void begin(unsigned long baud, uint32_t config = SERIAL_8N1);
   void end();
   int available() override;
@@ -159,6 +162,37 @@ extern HardwareSerial Serial2;
 extern HardwareSerial Serial3;
 typedef HardwareSerial USBSerial;
 #define SerialUSB Serial
+
+/* ESP32 core pieces (harmless elsewhere): hardware timers fire in bench time, LEDC PWM maps onto analogWrite. */
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
+#endif
+#ifndef DRAM_ATTR
+#define DRAM_ATTR
+#endif
+struct hw_timer_s;
+typedef struct hw_timer_s hw_timer_t;
+hw_timer_t* timerBegin(uint32_t frequency);                           // core v3
+hw_timer_t* timerBegin(uint8_t num, uint16_t divider, bool count_up);  // core v2
+void timerAttachInterrupt(hw_timer_t* timer, void (*fn)(void));
+void timerAttachInterrupt(hw_timer_t* timer, void (*fn)(void), bool edge);
+void timerDetachInterrupt(hw_timer_t* timer);
+void timerAlarm(hw_timer_t* timer, uint64_t alarm_value, bool autoreload, uint64_t reload_count);
+void timerAlarmWrite(hw_timer_t* timer, uint64_t alarm_value, bool autoreload);
+void timerAlarmEnable(hw_timer_t* timer);
+void timerAlarmDisable(hw_timer_t* timer);
+void timerStart(hw_timer_t* timer);
+void timerStop(hw_timer_t* timer);
+void timerEnd(hw_timer_t* timer);
+void timerWrite(hw_timer_t* timer, uint64_t value);
+uint64_t timerRead(hw_timer_t* timer);
+bool ledcAttach(uint8_t pin, uint32_t freq, uint8_t resolution);      // core v3: by pin
+bool ledcAttachChannel(uint8_t pin, uint32_t freq, uint8_t resolution, int8_t channel);
+uint32_t ledcSetup(uint8_t channel, uint32_t freq, uint8_t resolution);  // core v2: by channel
+void ledcAttachPin(uint8_t pin, uint8_t channel);
+bool ledcWrite(uint8_t pin_or_channel, uint32_t duty);
+uint32_t ledcRead(uint8_t pin_or_channel);
+bool ledcDetach(uint8_t pin);
 
 void setup(void);
 void loop(void);

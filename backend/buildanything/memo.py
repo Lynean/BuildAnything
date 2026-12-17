@@ -20,6 +20,16 @@ def _fingerprint(ledger: Ledger) -> str:
             for name in sorted(files):
                 info = os.stat(os.path.join(path, name))
                 digest.update(f"{path}/{name}:{info.st_mtime_ns}:{info.st_size}".encode())
+    if ledger.path.exists():
+        from . import evidence  # files outside those folders count too, once a recorded result relies on them
+
+        for rel in evidence.watched(ledger):
+            try:
+                for file in evidence.covered(ledger.root, rel):
+                    info = file.stat()
+                    digest.update(f"{file}:{info.st_mtime_ns}:{info.st_size}".encode())
+            except (evidence.EvidenceError, OSError):
+                digest.update(f"{rel}:unreadable".encode())
     return digest.hexdigest()
 
 

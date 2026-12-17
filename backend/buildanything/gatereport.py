@@ -9,11 +9,11 @@ from pathlib import Path
 import re
 from typing import Any
 
-from . import ci, memo, changes, compat, debugging, depgraph, designneeds, firmware, flashing, gates, interfaces, links, mechanical as mech, traceability
+from . import ci, memo, changes, compat, debugging, depgraph, designneeds, firmware, flashing, gates, interfaces, links, mechanical as mech, proof, traceability
 from . import devicefacts, documents
 from .ledger import Ledger, ProjectState
 
-STATUS = {"proven": "Proven", "deviated": "Accepted deviation", "failed": "Failed", "retest": "Test again", "not_tested": "Not tested yet", "needs_approval": "Test needs approval", "no_test": "No test"}
+STATUS = {"proven": "Proven", "partial": "Needs stronger proof", "blocked": "Couldn't be tested", "deviated": "Accepted deviation", "failed": "Failed", "retest": "Test again", "not_tested": "Not tested yet", "needs_approval": "Test needs approval", "no_test": "No test"}
 SUCCESSFUL_FLASH = ("running", "no_output")
 BOARD_PART = re.compile(r"esp32|esp8266|stm32|nucleo|arduino|rp2040|raspberry pi pico|teensy|atmega", re.I)
 BOARD_ROLE = re.compile(r"(main |primary |control )?(microcontroller|mcu)\b", re.I)
@@ -147,6 +147,10 @@ def _mechanical_design(ledger: Ledger, state: ProjectState) -> list[Blocker]:
 
 
 def _procurement(ledger: Ledger, state: ProjectState) -> list[Blocker]:
+    from . import shape
+
+    if not shape.on_team(state, "Procurement"):  # no one prices parts on this project's team, so there's no parts budget to keep
+        return []
     parts = mech.current_parts(state)
     wanted = sorted(set(designneeds.to_buy(state, parts)))
     if not wanted:
@@ -158,12 +162,11 @@ def _procurement(ledger: Ledger, state: ProjectState) -> list[Blocker]:
     currency = designneeds.currency(ledger)
     total = designneeds.estimated_total(state, parts, currency)
     if not budget:
-        from . import shape
-
-        screen = "Procurement" if shape.on_team(state, "Procurement") or not shape.on_team(state, "Mechanical") else "Mechanical"
-        out.append((YOU, f"Set the parts budget on the {screen} screen."))
+        out.append((YOU, "Set the parts budget on the Procurement screen."))
     elif total > budget:
-        out.append((YOU, f"The parts come to about {currency} {total:g}, over your {currency} {budget:g} budget. Raise the budget, or ask Procurement for cheaper options."))
+        owned = mech.rollup(ledger, state)["budget"].get("owned_cost")
+        also = f" (plus {currency} {owned:g} you already paid for owned parts, {currency} {total + owned:g} in all)" if owned else ""
+        out.append((YOU, f"The parts still to buy come to about {currency} {total:g}, over your {currency} {budget:g} budget{also}. Raise the budget, or ask Procurement for cheaper options."))
     return out
 
 
@@ -250,6 +253,9 @@ def _tests_written(ledger: Ledger) -> list[Blocker]:
     too_vague = [r["key"] for r in trace["rows"] if r["status"] == "no_test" and r["key"] in vague_keys]
     if too_vague:
         out.append((YOU, f"Say what you'd accept for {', '.join(too_vague)} on the Tests screen, so a test can be written."))
+    outdated = [t["key"] for t in trace["tests"] if t.get("outdatedBecause")]
+    if outdated:
+        out.append((YOU, f"These tests were written before their requirement was reworded: {', '.join(outdated)}. On the Tests screen, rewrite each one or keep it if it still fits."))
     waiting = sum(1 for t in trace["tests"] if t["status"] == "proposed")
     if waiting:
         out.append((YOU, f"Approve {waiting} {_plural(waiting, 'test', 'tests')}."))
@@ -415,7 +421,7 @@ def _integration(ledger: Ledger, state: ProjectState) -> list[Blocker]:
     if not trace["total"]:
         out.append((YOU, "Confirm the requirements."))
     out += _failed_tests(ledger, trace)
-    for status, label in (("retest", "need testing again"), ("not_tested", "haven't been tested"), ("needs_approval", "have tests awaiting approval"), ("no_test", "have no test")):
+    for status, label in (("partial", "passed, but only with weaker proof than they need"), ("blocked", "couldn't be tested, because something stopped the test"), ("retest", "need testing again"), ("not_tested", "haven't been tested"), ("needs_approval", "have tests awaiting approval"), ("no_test", "have no test")):
         keys = [r["key"] for r in trace["rows"] if r["status"] == status]
         if keys:
             out.append((YOU, f"{len(keys)} of the requirements {label}: {', '.join(keys[:10])}."))
@@ -449,7 +455,7 @@ def report(ledger: Ledger, gate: str) -> str:
     blocking = gates.missing(gate, state, ledger) if gate not in state.gates_approved else []
     trace = traceability.view(ledger)
     c = trace["counts"]
-    table = "\n".join(f"| {r['key']} | {r['text'].replace('|', '/')} | {', '.join(r['tests']) or 'None'} | {STATUS[r['status']]} |" for r in trace["rows"])
+    table = "\n".join(f"| {r['key']} | {r['text'].replace('|', '/')} | {', '.join(r['tests']) or 'None'} | {STATUS[r['status']]}{' ' + proof.KINDS[r['provenBy']] if r['status'] == 'proven' and r['provenBy'] else ''} |" for r in trace["rows"])
     accepted = [f"{f['finding']} *Reason: {f['reason']}*" + (" (safety)" if f["safety"] else "") for f in gates.closed_findings(state) if f["decision"] in ("accept", "dismiss")]
     deviated = [f"**{d['key']}:** {d['what']} *Why: {d['why']} What puts it right: {d['restores']}*" for d in trace["deviations"] if d["status"] == "active"]
     dropped = [f"**{d['key']}:** {d['text']} *Why: {d['why']}*" for d in trace["dropped"]]
@@ -475,7 +481,7 @@ def report(ledger: Ledger, gate: str) -> str:
 
 ## Does it do what we said?
 
-{c['proven']} of {trace['total']} requirements are proven. Accepted deviations: {c['deviated']}. Failed: {c['failed']}. To test again: {c['retest']}. Not tested yet: {c['not_tested']}. Test waiting for approval: {c['needs_approval']}. No test: {c['no_test']}.
+{c['proven']} of {trace['total']} requirements are proven. Accepted deviations: {c['deviated']}. Needs stronger proof: {c['partial']}. Failed: {c['failed']}. Couldn't be tested: {c['blocked']}. To test again: {c['retest']}. Not tested yet: {c['not_tested']}. Test waiting for approval: {c['needs_approval']}. No test: {c['no_test']}.
 
 | Requirement | What it says | Tests | Status |
 |---|---|---|---|

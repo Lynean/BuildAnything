@@ -212,7 +212,7 @@ def _usual_install(tool: str) -> str | None:
 
 def detect_cli(tool: str) -> dict[str, Any]:
     info = CLI_TOOLS[tool]
-    path = next((p for p in (shutil.which(e) for e in info["exe"]) if p), None) or _usual_install(tool)
+    path = next((p for p in (which(e) for e in info["exe"]) if p), None) or _usual_install(tool)  # PATH as Windows records it now, so tools added since start-up are found
     if not path:
         return {"tool": tool, "found": False, "detail": f"{info['name']} wasn't found on PATH."}
     if info["version"] is None:

@@ -145,6 +145,20 @@ async def test_approving_a_part_revises_it_and_reopens_checks(led):
 
 
 @pytest.mark.asyncio
+async def test_a_part_can_be_renamed_and_a_change_that_alters_nothing_is_refused(led):
+    part(led)
+    rename = ch.propose(led, "Match the new design", "The bracket became a coupler", "part", "P1", {"name": "Coupler"}, HUMAN)
+    await reviewed(led, rename)
+    ch.approve(led, rename, "", HUMAN)
+    assert mech.current_parts(led.state())[0]["fields"]["name"] == "Coupler"
+    same = ch.propose(led, "Same material", "Already PLA", "part", "P1", {"material": "PLA"}, HUMAN)
+    await reviewed(led, same)
+    with pytest.raises(ch.ChangeError, match="change nothing"):
+        ch.approve(led, same, "", HUMAN)
+    assert ch._fold(led)[same]["status"] == "open"
+
+
+@pytest.mark.asyncio
 async def test_replacing_a_component_retires_its_connections(led):
     comp, wire = component(led), None
     wire = net(led, comp)
@@ -382,3 +396,24 @@ def test_an_approved_packet_change_lets_the_agent_change_that_packet_after_the_f
     ch.approve(led, change, "Owner decided on session IDs.", HUMAN)
     saved = itf.save_packet(led, grown, agent)
     assert saved["name"] == "CMD" and led.state().packets["CMD"]["major"] == 2
+
+
+def test_an_agent_change_that_breaks_a_locked_rule_is_declined_with_that_rule(led):
+    import asyncio
+
+    from buildanything import workflow as wf
+
+    rule = wf.save_directive(led, title="No extra protection hardware", instruction="Do not add current monitors or extra protection boards.", locked=True, actor=HUMAN)
+    component(led)
+    agent = Actor.agent("electrical")
+    change = ch.propose(led, "Add an INA219 current monitor", "Measure servo current.", "component", led.state().of_type("component")[0]["id"], {"part_number": "INA219"}, agent)
+    gw = Gateway(verdict=ch.ChangeReview(recommendation="caution", summary="Conflicts.", risks=["Adds hardware"], missed=[], conflicts_with=rule["id"]))
+    asyncio.run(ch.review(led, gw, change))
+    assert gw.calls[0][1]["locked_directives"] == [{"id": rule["id"], "title": "No extra protection hardware", "rule": "Do not add current monitors or extra protection boards."}]
+    asyncio.run(ch.triage(led, gw, change))
+    view = next(c for c in ch.view(led) if c["id"] == change)
+    assert view["status"] == "rejected" and "No extra protection hardware" in view["decision"]["reason"]
+    other = ch.propose(led, "Swap the SG90", "Cheaper.", "component", led.state().of_type("component")[0]["id"], {"part_number": "MG90S"}, agent)
+    led.append(Actor.system("headquarters"), "change.reviewed", id=other, review={"recommendation": "caution", "summary": "", "risks": ["r"], "missed": [], "conflicts_with": "dir_made_up"})
+    asyncio.run(ch.triage(led, gw, other))
+    assert next(c for c in ch.view(led) if c["id"] == other)["status"] == "open"  # an id that isn't a locked rule changes nothing

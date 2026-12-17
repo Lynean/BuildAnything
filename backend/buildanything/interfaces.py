@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from .schema import BaseModel, Field
 
 from . import codegen as gen
 from .gateway import Gateway
@@ -690,11 +690,11 @@ class PacketOut(BaseModel):
     endianness: str = Field(description="little or big")
     producer: str
     consumers: list[str]
-    chunked: bool
+    chunked: bool = Field(description="True when data can exceed one transport frame, such as a trajectory upload or image stream. A command that starts motion must be chunked or carry an ID so it can't run twice")
     raw: bool = Field(default=False, description="Set True for standard wire formats like BLE HID reports, I2C registers or CAN payloads that must not have BuildAnything's 2-byte prefix or CRC16")
     checksum: bool | None = Field(default=None, description="Override CRC16 checksum (defaults to True for framed packets and False for raw packets)")
     note: str
-    fields: list[FieldOut]
+    fields: list[FieldOut] = Field(description="The smallest types that fit the real range; physical quantities with a unit; min and max only where a value outside should be refused; var_bytes only as the last field. No packet type, version or checksum field: the app adds those")
 
 
 def definition_from(output: PacketOut) -> dict[str, Any]:

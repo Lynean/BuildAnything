@@ -4,6 +4,14 @@
 
 ---
 
+## Skill edition (primary co-builder workflow)
+
+Use [`skills/buildanything/SKILL.md`](skills/buildanything/SKILL.md) for host-driven engineering work. The host supplies reasoning and optional native subagents. The engine (run from the terminal with `python skills/buildanything/scripts/engine.py <command>`) keeps the single record of requirements, tests and results; `engine.py view <id>` opens a small read-only state page; Mission Control is optional. `python skills/package.py --install` packages the engine with the skill; modules the skill uses must start on plain Python, so load outside libraries through `extras.later` and models through `schema`. No internal model API or nested agent CLI is needed. Preserve the user's chosen scope and existing project records.
+
+The commands below drive the engine. Projects with an existing `ledger/events.jsonl` are engine projects: inspect pause/directives, and set `BUILDANYTHING_MENTOR_LOCAL_ONLY=1` on bookkeeping invocations. Do not launch internal agent runs as part of the skill workflow.
+
+---
+
 ## 1. Environment & Quick Commands (Windows)
 - **Python venv:** `backend\.venv\Scripts\python.exe`
 - **Mission Control GUI + API:** `start.bat` (or `backend\.venv\Scripts\python.exe -m buildanything.cli serve --port 8787`) → `http://127.0.0.1:8787/`
@@ -24,8 +32,9 @@
 2. **Build code / CAD / PCB directly in `projects/<project_id>/`.**
 3. **Verify deterministically (logged to ledger & Mission Control):**
    ```powershell
-   backend\.venv\Scripts\python.exe -m buildanything.cli cobuilder <project_id> verify --params '{"title":"Pytest Suite","cwd_rel":"software","command":["C:/Leisure/BuildAnything/backend/.venv/Scripts/python.exe","-m","pytest","-q"]}'
+   backend\.venv\Scripts\python.exe -m buildanything.cli cobuilder <project_id> verify --params '{"title":"Pytest Suite","cwd_rel":"software","files":["software"],"command":["C:/Leisure/BuildAnything/backend/.venv/Scripts/python.exe","-m","pytest","-q"]}'
    ```
+   `files` lists the project-relative files or folders the check covers. Only a check that lists them can back a requirement's test, and it stops counting when one of them changes. Cite its `eventId` in `evidence_events` with `tests <project_id> propose_result`.
 4. **Register deliverable & commit project repo:**
    ```powershell
    backend\.venv\Scripts\python.exe -m buildanything.cli cobuilder <project_id> deliverable --params '{"department":"Software","title":"...","summary":"...","files":["..."],"commit":true}'

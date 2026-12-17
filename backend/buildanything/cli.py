@@ -21,12 +21,29 @@ from pathlib import Path
 from typing import Any
 
 from . import autopilot
-from .engine import BuildAnythingEngine, DATA_ROOT, EngineError
-from .mcp_server import run_mcp
+from .engine import BuildAnythingEngine, DATA_ROOT, EngineError, agent_params
+from .extras import MissingLibrary
 
 
 def _print(data: Any) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False, default=str))
+
+
+def _params_text(value: str) -> str:
+    """JSON as given, or @path to read it from a file, which avoids shell quoting (PowerShell mangles inner quotes)."""
+    if not value.startswith("@"):
+        return value
+    try:
+        return Path(value[1:]).read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"can't read {value[1:]}: {exc}") from exc
+
+
+def _latest_project(eng: BuildAnythingEngine) -> str:
+    found = [p for p in eng.root.iterdir() if not p.name.startswith("_") and (p / "ledger" / "events.jsonl").is_file()] if eng.root.is_dir() else []
+    if not found:
+        raise EngineError("There are no projects yet.")
+    return max(found, key=lambda p: (p / "ledger" / "events.jsonl").stat().st_mtime).name
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -49,6 +66,10 @@ def _parser() -> argparse.ArgumentParser:
     p_list = sub.add_parser("projects", help="List projects.")
     p_list.add_argument("--all", action="store_true", help="Include disconnected projects.")
 
+    p_view = sub.add_parser("view", help="Open a small read-only page showing a project's state. Needs no server.")
+    p_view.add_argument("project_id", nargs="?", default=None, help="Defaults to the project worked on most recently.")
+    p_view.add_argument("--no-open", action="store_true", help="Write the page and print its path without opening a browser.")
+
     # create
     p_create = sub.add_parser("create", help="Create a new project.")
     p_create.add_argument("--name", required=True)
@@ -66,6 +87,7 @@ def _parser() -> argparse.ArgumentParser:
     p_adv = sub.add_parser("advance", help="Run Headquarters & parallel department steps synchronously.")
     p_adv.add_argument("project_id")
     p_adv.add_argument("--max-steps", type=int, default=24)
+    p_adv.add_argument("--max-usd", type=float, default=None, help="Cap this round's AI spend; running jobs finish, nothing new starts.")
 
     # run (autopilot)
     p_run = sub.add_parser("run", help="Run Autopilot on an existing project, or create and run a new one.")
@@ -121,28 +143,48 @@ def _parser() -> argparse.ArgumentParser:
     # changes, tests, electrical, software, connections
     p_chg = sub.add_parser("changes", help="Manage Change Requests (list, propose, approve, reject, reopen).")
     p_chg.add_argument("project_id")
-    p_chg.add_argument("action", choices=["list", "propose", "approve", "reject", "reopen"])
-    p_chg.add_argument("--params", default="{}", help="JSON object of action parameters.")
+    p_chg.add_argument("action", choices=["list", "propose", "review", "approve", "reject", "reopen"])
+    p_chg.add_argument("--params", type=_params_text, default="{}", help="JSON object of action parameters.")
+
+    p_inb = sub.add_parser("inbox", help="List or decide everything waiting for a person (records, findings, questions, writes, tool requests, acks).")
+    p_inb.add_argument("project_id")
+    p_inb.add_argument("action", nargs="?", default="list", choices=["list", "decide"])
+    p_inb.add_argument("--params", type=_params_text, default="{}", help='JSON, e.g. {"decisions":[{"id":"...","decision":"approve"}]}')
 
     p_tst = sub.add_parser("tests", help="Manage requirements traceability and tests.")
     p_tst.add_argument("project_id")
-    p_tst.add_argument("action", choices=["summary", "approve_all", "accept_proposal", "dismiss_proposal", "record_result", "clarify"])
-    p_tst.add_argument("--params", default="{}", help="JSON object of action parameters.")
+    p_tst.add_argument("action", choices=["summary", "approve_all", "accept_proposal", "dismiss_proposal", "record_result", "clarify", "propose_result", "blocked", "set_proof", "to_review", "review", "rewrite_test", "keep_test"])
+    p_tst.add_argument("--params", type=_params_text, default="{}", help="JSON object of action parameters.")
+
+    p_fct = sub.add_parser("facts", help="Outside facts, each sourced or a guess: find words in a source, add a fact, list them.")
+    p_fct.add_argument("project_id")
+    p_fct.add_argument("action", nargs="?", default="list", choices=["list", "find", "add"])
+    p_fct.add_argument("--params", type=_params_text, default="{}", help="JSON object of action parameters.")
+
+    p_mis = sub.add_parser("mistakes", help="Show that a check can fail: run it on copies of some files, one planted mistake each. Needs no project.")
+    p_mis.add_argument("--root", default=".", help="The folder holding the files.")
+    p_mis.add_argument("--params", type=_params_text, default="{}", help="JSON: command, files, mistakes, and optionally cwd_rel, timeout_s, fails_with.")
+
+    for name, what in (("mechanical", "a Mechanical action (summary, add_part, ...)"), ("procurement", "a Procurement action (summary, set_budget with kind cost|owned_cost|mass_g, ...)")):
+        p_dept = sub.add_parser(name, help=f"Run {what}.")
+        p_dept.add_argument("project_id")
+        p_dept.add_argument("action")
+        p_dept.add_argument("--params", type=_params_text, default="{}", help="JSON object of action parameters.")
 
     p_ee = sub.add_parser("electrical", help="Run an Electrical action (summary, add_component, attach_datasheet_url, upsert_net, list_packets, etc.).")
     p_ee.add_argument("project_id")
     p_ee.add_argument("action")
-    p_ee.add_argument("--params", default="{}", help="JSON object of action parameters.")
+    p_ee.add_argument("--params", type=_params_text, default="{}", help="JSON object of action parameters.")
 
     p_sw = sub.add_parser("software", help="Run a Software/Simulation action (summary, build, run_tests, set_autotest, list_packets, upsert_packet, etc.).")
     p_sw.add_argument("project_id")
     p_sw.add_argument("action")
-    p_sw.add_argument("--params", default="{}", help="JSON object of action parameters.")
+    p_sw.add_argument("--params", type=_params_text, default="{}", help="JSON object of action parameters.")
 
     p_conn = sub.add_parser("connections", help="Manage external MCP/API connections (list, requests, call, approve_write, reject_write, set_trust, approve_connection, reject_connection, set_key, remove).")
     p_conn.add_argument("action", choices=["list", "requests", "call", "approve_write", "reject_write", "set_trust", "approve_connection", "reject_connection", "set_key", "remove"])
     p_conn.add_argument("--project-id", default=None)
-    p_conn.add_argument("--params", default="{}", help="JSON object of action parameters.")
+    p_conn.add_argument("--params", type=_params_text, default="{}", help="JSON object of action parameters.")
 
     p_rec = sub.add_parser("reception", help="Ask External Service to connect or build an MCP bridge for any external app (Altium, Blender, Figma, KiCad, etc.).")
     p_rec.add_argument("message")
@@ -150,23 +192,23 @@ def _parser() -> argparse.ArgumentParser:
 
     p_brg = sub.add_parser("bridges", help="Manage custom local FastMCP app bridges (list, inspect, draft, auto_connect, set_auto_connect, approve, reject, revoke).")
     p_brg.add_argument("action", choices=["list", "inspect", "draft", "auto_connect", "set_auto_connect", "approve", "reject", "revoke"])
-    p_brg.add_argument("--params", default="{}", help="JSON object of action parameters.")
+    p_brg.add_argument("--params", type=_params_text, default="{}", help="JSON object of action parameters.")
 
     p_wf = sub.add_parser("workflow", help="Inspect or author workflow directives, autonomy policy, and live activity feed.")
     p_wf.add_argument("project_id")
     p_wf.add_argument("action", choices=["get", "set_policy", "list_directives", "save_directive", "remove_directive", "activity"])
-    p_wf.add_argument("--params", default="{}", help="JSON object of action parameters.")
+    p_wf.add_argument("--params", type=_params_text, default="{}", help="JSON object of action parameters.")
 
-    p_cb = sub.add_parser("cobuilder", help="External-AI Co-Builder loop (context, summary, log, deliverable, verify).")
+    p_cb = sub.add_parser("cobuilder", help="External-AI Co-Builder loop (context, summary, plan, log, deliverable, verify).")
     p_cb.add_argument("project_id")
-    p_cb.add_argument("action", choices=["context", "summary", "log", "deliverable", "verify"])
-    p_cb.add_argument("--params", default="{}", help="JSON object of action parameters.")
+    p_cb.add_argument("action", choices=["context", "summary", "log", "deliverable", "verify", "plan"])
+    p_cb.add_argument("--params", type=_params_text, default="{}", help="JSON object of action parameters.")
     p_cb.add_argument("--actor", default="external_ai", help="Co-Builder actor name (default external_ai).")
 
     p_mnt = sub.add_parser("mentor", help="Parallel interactive Mentor (summary, config, explain, record, ask).")
     p_mnt.add_argument("project_id")
     p_mnt.add_argument("action", choices=["summary", "config", "explain", "record", "ask"])
-    p_mnt.add_argument("--params", default="{}", help="JSON object of action parameters.")
+    p_mnt.add_argument("--params", type=_params_text, default="{}", help="JSON object of action parameters.")
     p_mnt.add_argument("--actor", default="human")
 
     # approve-gate
@@ -195,10 +237,20 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except ModuleNotFoundError as exc:  # the packaged skill carries the record keeping, not the whole application
+        print(json.dumps({"error": f"This command needs the full BuildAnything install: {exc}"}), file=sys.stderr)
+        return 1
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     root = args.data_dir or DATA_ROOT
 
     if args.cmd == "mcp":
+        from .mcp_server import run_mcp  # slow to load, and only this command needs it
+
         run_mcp(transport="streamable-http" if args.http else "stdio", host=args.host, port=args.port, root=root)
         return 0
 
@@ -211,10 +263,32 @@ def main(argv: list[str] | None = None) -> int:
         uvicorn.run(app, host=args.host, port=args.port)
         return 0
 
+    if args.cmd == "mistakes":  # keeps no record, so it starts no engine
+        from . import control
+
+        try:
+            result = control.check(Path(args.root), agent_params(json.loads(args.params or "{}")))
+        except (control.ControlError, json.JSONDecodeError) as exc:
+            print(json.dumps({"error": str(exc)}), file=sys.stderr)
+            return 1
+        _print(result)
+        return 0 if result["caught"] else 1
+
     eng = BuildAnythingEngine(root=root)
     try:
         if args.cmd == "projects":
             _print(eng.list_projects(include_disconnected=args.all))
+        elif args.cmd == "view":
+            from . import viewer
+
+            pid = args.project_id or _latest_project(eng)
+            page = viewer.write(eng.ledger(pid))
+            opened = False
+            if not args.no_open:
+                import webbrowser
+
+                opened = webbrowser.open(page.as_uri())
+            _print({"project": pid, "page": str(page), "opened": opened})
         elif args.cmd == "create":
             _print(
                 eng.create_project(
@@ -230,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "status":
             _print(eng.status_snapshot(args.project_id))
         elif args.cmd == "advance":
-            _print(asyncio.run(eng.advance_project(args.project_id, max_steps=args.max_steps, immediate=True)))
+            _print(asyncio.run(eng.advance_project(args.project_id, max_steps=args.max_steps, immediate=True, max_usd=args.max_usd)))
         elif args.cmd == "run":
             pid = args.project_id
             if not pid:
@@ -284,25 +358,32 @@ def main(argv: list[str] | None = None) -> int:
             act = "add_department" if args.action == "add" else "remove_department"
             _print(eng.control_project(args.project_id, act, {"department": args.department, "reason": args.reason}, actor="cli"))
         elif args.cmd == "changes":
-            _print(eng.changes_action(args.project_id, args.action, json.loads(args.params or "{}"), actor="cli"))
+            _print(eng.changes_action(args.project_id, args.action, agent_params(json.loads(args.params or "{}")), actor="cli"))
+        elif args.cmd in ("mechanical", "procurement"):
+            method = eng.mechanical_action if args.cmd == "mechanical" else eng.procurement_action
+            _print(method(args.project_id, args.action, agent_params(json.loads(args.params or "{}")), actor="cli"))
+        elif args.cmd == "inbox":
+            _print(asyncio.run(eng.inbox_action(args.project_id, args.action, agent_params(json.loads(args.params or "{}")), actor="cli")))
         elif args.cmd == "tests":
-            _print(eng.tests_action(args.project_id, args.action, json.loads(args.params or "{}"), actor="cli"))
+            _print(eng.tests_action(args.project_id, args.action, agent_params(json.loads(args.params or "{}")), actor="cli"))
+        elif args.cmd == "facts":
+            _print(eng.facts_action(args.project_id, args.action, agent_params(json.loads(args.params or "{}")), actor="cli"))
         elif args.cmd == "electrical":
-            _print(asyncio.run(eng.electrical_action(args.project_id, args.action, json.loads(args.params or "{}"), actor="cli")))
+            _print(asyncio.run(eng.electrical_action(args.project_id, args.action, agent_params(json.loads(args.params or "{}")), actor="cli")))
         elif args.cmd == "software":
-            _print(asyncio.run(eng.software_action(args.project_id, args.action, json.loads(args.params or "{}"), actor="cli")))
+            _print(asyncio.run(eng.software_action(args.project_id, args.action, agent_params(json.loads(args.params or "{}")), actor="cli")))
         elif args.cmd == "connections":
-            _print(asyncio.run(eng.connections_action(args.project_id, args.action, json.loads(args.params or "{}"), actor="cli")))
+            _print(asyncio.run(eng.connections_action(args.project_id, args.action, agent_params(json.loads(args.params or "{}")), actor="cli")))
         elif args.cmd == "reception":
             _print(asyncio.run(eng.talk_external_service(args.message, project_id=args.project_id)))
         elif args.cmd == "bridges":
-            _print(asyncio.run(eng.bridges_action(args.action, json.loads(args.params or "{}"), actor="cli")))
+            _print(asyncio.run(eng.bridges_action(args.action, agent_params(json.loads(args.params or "{}")), actor="cli")))
         elif args.cmd == "workflow":
-            _print(eng.workflow_action(args.project_id, args.action, json.loads(args.params or "{}"), actor="cli"))
+            _print(eng.workflow_action(args.project_id, args.action, agent_params(json.loads(args.params or "{}")), actor="cli"))
         elif args.cmd == "cobuilder":
-            _print(eng.cobuilder_action(args.project_id, args.action, json.loads(args.params or "{}"), actor=args.actor))
+            _print(eng.cobuilder_action(args.project_id, args.action, agent_params(json.loads(args.params or "{}")), actor=args.actor))
         elif args.cmd == "mentor":
-            _print(asyncio.run(eng.mentor_action(args.project_id, args.action, json.loads(args.params or "{}"), actor=args.actor)))
+            _print(asyncio.run(eng.mentor_action(args.project_id, args.action, agent_params(json.loads(args.params or "{}")), actor=args.actor)))
         elif args.cmd == "approve-gate":
             _print(eng.approve_gate(args.project_id, gate=args.gate, actor="cli"))
         elif args.cmd == "report":
@@ -315,7 +396,14 @@ def main(argv: list[str] | None = None) -> int:
             _print(eng.list_files(args.project_id, path=args.path))
         elif args.cmd == "read":
             _print(eng.read_file(args.project_id, path=args.path, start=args.start, max_chars=args.max_chars))
+        if getattr(args, "project_id", None) and args.cmd != "view":
+            from . import viewer
+
+            viewer.refresh(eng.ledger(args.project_id))
     except EngineError as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+    except MissingLibrary as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
     return 0

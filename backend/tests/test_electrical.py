@@ -186,6 +186,16 @@ def test_a_motor_across_a_bridge_needs_no_ground_but_a_one_wire_part_does(led):
     assert "SENSOR" in [r for r in compat.run_checks(led.state()) if r["rule"] == "Common ground"][0]["message"]
 
 
+def test_a_divider_resistor_needs_no_ground_but_a_sensor_does(led):
+    mcu, top, sensor = part(led, "MCU"), part(led, "RES100K"), part(led, "SENSOR")
+    net(led, "GND", "ground", None, (mcu, "G", "gnd", {}))
+    net(led, "VBAT", "power", 7.4, (top, "1", "power_in", {"refdes": "R3"}))
+    net(led, "SENSE", "signal", 2.4, (top, "2", "output", {"refdes": "R3"}), (mcu, "A0", "input", {}))
+    assert statuses(led, "Common ground") == ["pass"]
+    net(led, "S", "signal", 3.3, (sensor, "OUT", "output", {"refdes": "U7"}), (mcu, "A1", "input", {}))
+    assert "SENSOR" in [r for r in compat.run_checks(led.state()) if r["rule"] == "Common ground"][0]["message"]
+
+
 def test_temperature(led):
     a = part(led, "A")
     param(led, a, "op_temp_c", min=10, max=30)

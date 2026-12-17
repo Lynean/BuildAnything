@@ -242,6 +242,84 @@ def recent_activity(ledger: Ledger, app_ledger: Ledger, limit: int = 80) -> list
     return rows[:limit]
 
 
+_BAD_OUTCOMES = {"FAILED", "BLOCKED", "PARTIAL", "ERROR", "STOPPED"}
+_QUIET_AGENTS = {"router"}  # Headquarters' dispatcher: a fraction of a cent per hop, and it would bury the real work
+
+
+def agent_calls(ledger: Ledger, limit: int = 60) -> dict[str, Any]:
+    """The live feed as agent calls only, newest first: one row per department job (its AI calls and report inside), plus
+    each standalone AI call (Mentor, datasheet reader, reviewers). A call that fails or repeats the same way back to back is
+    folded into one row with a count, so a retry loop reads as one line."""
+    events = ledger.events()
+    jobs: dict[str, dict[str, Any]] = {}
+    order: list[dict[str, Any]] = []
+    for ev in events:
+        d = ev["data"]
+        if ev["kind"] == "job.started":
+            row = {"id": ev["id"], "kind": "job", "at": ev["at"], "agent": d.get("department", "?"), "title": str(d.get("title", ""))[:200],
+                   "items": [str(i)[:600] for i in (d.get("items") or [])][:4], "outcome": "RUNNING", "seconds": None, "usd": 0.0, "calls": [], "report": None, "_dept": d.get("department")}
+            jobs[d.get("id", ev["id"])] = row
+            order.append(row)
+        elif ev["kind"] == "job.finished":
+            row = jobs.get(d.get("id", ""))
+            if row:
+                row["outcome"], row["seconds"], row["_end"] = str(d.get("outcome", "DONE")).upper(), d.get("seconds"), ev["at"]
+                if d.get("reason"):
+                    row["reason"] = str(d["reason"])[:300]
+        elif ev["kind"] == "spend.recorded":
+            call = {"at": ev["at"], "agent": d.get("agent", "?"), "area": d.get("area", ""), "model": d.get("model", ""), "tier": d.get("tier", ""),
+                    "usd": float(d.get("usd") or 0), "requests": d.get("requests"), "input": d.get("input"), "output": d.get("output")}
+            if call["agent"] in _QUIET_AGENTS:
+                continue
+            owner = next((r for r in reversed(order) if r["kind"] == "job" and r["_dept"] == call["area"] and r["at"] <= ev["at"] and (r.get("_end") is None or ev["at"] <= r["_end"])), None)
+            if owner:
+                owner["calls"].append(call)
+                owner["usd"] += call["usd"]
+            else:
+                order.append({"id": ev["id"], "kind": "call", "at": ev["at"], "agent": call["agent"], "title": f"{call['area']} · {call['agent']}", "items": [],
+                              "outcome": "DONE", "seconds": None, "usd": call["usd"], "calls": [call], "report": None, "_dept": call["area"]})
+        elif ev["kind"] == "tool.crashed":
+            crash = f"{d.get('tool', '?')}: {str(d.get('error', ''))[:300]}"
+            owner = next((r for r in reversed(order) if r["kind"] == "job" and r["_dept"] == d.get("area") and r["at"] <= ev["at"] and (r.get("_end") is None or ev["at"] <= r["_end"])), None)
+            if owner:
+                owner.setdefault("crashes", []).append(crash)
+            else:
+                order.append({"id": ev["id"], "kind": "call", "at": ev["at"], "agent": d.get("agent") or "?", "title": f"{d.get('area', '')} · tool crashed", "items": [],
+                              "outcome": "ERROR", "seconds": None, "usd": 0.0, "calls": [], "report": None, "_dept": d.get("area"), "crashes": [crash]})
+        elif ev["kind"] == "report.filed":
+            owner = next((r for r in reversed(order) if r["kind"] == "job" and r["_dept"] == d.get("department") and r["report"] is None and r["at"] <= ev["at"]), None)
+            if owner:
+                owner["report"] = {"type": d.get("type"), "done": [str(x)[:400] for x in (d.get("done") or [])][:8],
+                                   "not_checked": [str(x)[:400] for x in (d.get("not_checked") or [])][:6],
+                                   "needs": [str(n.get("what") if isinstance(n, dict) else n)[:300] for n in (d.get("needs") or [])][:6],
+                                   "checks": [f"{c.get('check')}: {c.get('result')}" for c in (d.get("evidence") or []) if isinstance(c, dict)][:10]}
+                if owner["outcome"] == "RUNNING" and d.get("type"):
+                    owner["outcome"] = str(d["type"]).upper()
+    rows: list[dict[str, Any]] = []
+    for row in reversed(order):  # newest first
+        row.pop("_end", None)
+        key = (row["kind"], row["_dept"], row["agent"], row["title"] if row["kind"] == "job" else "", row["outcome"] if row["kind"] == "job" else "")
+        prev = rows[-1] if rows else None
+        repeat = prev is not None and prev["_key"] == key and (row["kind"] == "call" or row["outcome"] in _BAD_OUTCOMES)
+        if repeat:
+            prev["count"] += 1
+            prev["usd"] += row["usd"]
+            prev["attempts"].append({"at": row["at"], "outcome": row["outcome"], "usd": round(row["usd"], 4)})
+            prev["first_at"] = row["at"]
+            continue
+        rows.append({**row, "_key": key, "count": 1, "first_at": row["at"], "attempts": [{"at": row["at"], "outcome": row["outcome"], "usd": round(row["usd"], 4)}]})
+        if len(rows) > limit:
+            break
+    out = []
+    for r in rows[:limit]:
+        r.pop("_key", None)
+        r.pop("_dept", None)
+        r["usd"] = round(r["usd"], 4)
+        out.append(r)
+    total = sum(1 for e in events if e["kind"] == "job.started") + sum(1 for r in order if r["kind"] == "call")
+    return {"rows": out, "total": total}
+
+
 def _compact_data(data: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in data.items():

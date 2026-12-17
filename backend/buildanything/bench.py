@@ -59,6 +59,34 @@ def _sources(folder: Path) -> list[Path]:
     return sorted(p for p in folder.rglob("*") if p.suffix in SOURCE and p.is_file() and not (set(q.name.lower() for q in p.relative_to(folder).parents) & SKIP_DIRS))
 
 
+def _test_only(base: Path) -> list[str]:
+    """File-name patterns the device's host-test list marks as test-only (its "exclude" patterns, such as *_test.cpp). Those files
+    carry their own main() for laptop tests, so the bench, which links the firmware against its own main, leaves them out."""
+    import json
+
+    try:
+        data = json.loads((base / "host_tests.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return sorted({str(pat) for test in data.get("tests") or [] if isinstance(test, dict) for pat in test.get("exclude") or []})
+
+
+_MAIN = re.compile(r"^\s*int\s+main\s*\(", re.M)
+
+
+def _is_test_program(path: Path, test_only: list[str]) -> bool:
+    """A laptop-test program: matched by a host test's exclude pattern and carrying its own main(). A test may also exclude real
+    firmware files (battery.cpp, say) to put its own fakes in their place; the bench still needs those, so they stay."""
+    import fnmatch
+
+    if not any(fnmatch.fnmatch(path.name, pat) for pat in test_only):
+        return False
+    try:
+        return bool(_MAIN.search(path.read_text(encoding="utf-8", errors="ignore")))
+    except OSError:
+        return False
+
+
 def libraries(base: Path) -> list[Path]:
     """Libraries the firmware uses: its own lib/ folders and what PlatformIO downloaded."""
     found = [p for p in sorted((base / "lib").glob("*")) if p.is_dir()]
@@ -86,7 +114,8 @@ def _headers_hash(*folders: Path) -> str:
 
 
 def runtime_hash() -> str:
-    return _hash(*(p.read_bytes() for p in sorted(RUNTIME.rglob("*")) if p.is_file()))
+    """The laptop runtime and this file: a fix to how the bench builds (which files it links, say) must rerun old results."""
+    return _hash(Path(__file__).read_bytes(), *(p.read_bytes() for p in sorted(RUNTIME.rglob("*")) if p.is_file()))
 
 
 def fingerprint(root: Path, device: str) -> str:
@@ -185,7 +214,11 @@ def build(root: Path, device: str, extra: list[Path] | None = None) -> dict[str,
     includes = [build_dir / "board", RUNTIME, base / "include", base / "src", folder, *lib_includes]
     project_headers = _headers_hash(base / "include", base / "src", base / "lib", folder, RUNTIME, build_dir / "board")
     jobs: list[tuple[Path, Path, str]] = []
-    for src in [*_sources(base / "src"), *(extra or []), *([folder / "scenarios.cpp"] if (folder / "scenarios.cpp").exists() else []), RUNTIME / "bench.cpp"]:
+    import fnmatch
+
+    test_only = _test_only(base)
+    firmware_sources = [p for p in _sources(base / "src") if not _is_test_program(p, test_only)]
+    for src in [*firmware_sources, *(extra or []), *([folder / "scenarios.cpp"] if (folder / "scenarios.cpp").exists() else []), RUNTIME / "bench.cpp"]:
         jobs.append((src, build_dir / "obj" / f"{_hash(src.as_posix(), src.read_bytes(), project_headers)}.o", "own"))
     lib_jobs = []
     for lib in libs:
@@ -213,12 +246,24 @@ def build(root: Path, device: str, extra: list[Path] | None = None) -> dict[str,
     if errors:
         return {"ok": False, "ran": True, "stage": "compile", "errors": errors[:12]}
 
+    # Serial1-3 sit in their own archive members: the linker takes one only if the firmware didn't define it (STM32duino's
+    # HardwareSerial Serial2(PA3, PA2);). Weak symbols would do the same but break start-up under MinGW.
+    serial_objs = []
+    for n in (1, 2, 3):
+        src = RUNTIME / f"bench_serial{n}.cpp"
+        obj, failure = _compile_one(src, build_dir / "obj" / f"{_hash(src.as_posix(), src.read_bytes(), project_headers)}.o", includes, [])
+        if failure:
+            return {"ok": False, "ran": True, "stage": "compile", "errors": _errors(failure, base)[:4] or [{"where": "runtime", "text": failure[-300:]}]}
+        serial_objs.append(obj)
+    serials = build_dir / "serials.a"
+    serials.unlink(missing_ok=True)
+    subprocess.run(["ar", "rcs", str(serials), *map(str, serial_objs)], capture_output=True, timeout=120)
     exe = build_dir / "bench.exe"
     archive = build_dir / "libs.a"
     archive.unlink(missing_ok=True)
     if lib_objects:
         subprocess.run(["ar", "rcs", str(archive), *map(str, lib_objects)], capture_output=True, timeout=120)
-    link = subprocess.run([gpp, "-o", str(exe), *map(str, objects), *([str(archive)] if lib_objects else []), "-static"], capture_output=True, text=True, timeout=300)
+    link = subprocess.run([gpp, "-o", str(exe), *map(str, objects), *([str(archive)] if lib_objects else []), str(serials), "-static"], capture_output=True, text=True, timeout=300)
     if link.returncode != 0:
         missing = sorted(set(re.findall(r"undefined reference to `([^']+)'", link.stdout + link.stderr)))[:8]
         detail = [{"where": "runtime", "text": f"The bench doesn't provide {name} yet."} for name in missing] or [{"where": "bench", "text": (link.stdout + link.stderr).strip()[-300:]}]
@@ -264,8 +309,16 @@ def run(root: Path, device: str) -> dict[str, Any]:
     if not built["ok"]:
         return {**built, "scenarios": []}
     exe = built["exe"]
-    listed = json.loads(subprocess.run([exe, "list"], capture_output=True, text=True, timeout=30).stdout or "[]")
+    listing = subprocess.run([exe, "list"], capture_output=True, text=True, timeout=30)
+    try:
+        listed = json.loads(listing.stdout or "[]")
+    except ValueError:
+        listed = []
     results_dir = bench_dir(root, device) / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    if not listed:  # the program died before main() could list anything: a crash while starting up, not a missing scenario
+        why = (listing.stderr.strip().splitlines() or [f"exit code {listing.returncode}"])[-1][:300]
+        return {"ok": False, "ran": False, "stage": "start", "scenarios": [], "errors": [{"where": "firmware" if listing.returncode else "bench", "text": f"The bench program listed no scenarios ({why}). If it crashed, the cause is usually a global object whose constructor fails before setup()."}]}
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda i: _run_one(exe, i, results_dir / str(i)), range(len(listed))))
     for r, meta in zip(results, listed):

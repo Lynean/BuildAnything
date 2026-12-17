@@ -9,8 +9,17 @@
 #include <deque>
 #include <string>
 #include <vector>
+void bench_fire_timers();  // ESP32 hardware timers, defined at the end; advance() calls it
+void bench_run_tasks();   // FreeRTOS tasks, defined at the end; run at safe points (between loops, in delay and yield)
+void bench_call_loop();   // loop(), unless setup() or loop() ended the Arduino loop task with vTaskDelete(NULL)
 #include <exception>
 #include <stdexcept>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include "freertos/task.h"
+struct bench_loop_task_deleted {};  // vTaskDelete(NULL) from setup() or loop(): the Arduino loop task ends
+static bool g_loop_deleted = false;
 
 #ifndef BENCH_SPI_MAX_HZ
 #define BENCH_SPI_MAX_HZ 42000000UL
@@ -130,6 +139,7 @@ void advance(uint64_t ns) {
   move_serial();
   tick_all();
   if (!g_isrs.empty()) check_edges();
+  ::bench_fire_timers();
 }
 
 int port_of(int pin) { return pin >= 256 && pin < 256 + 176 ? (pin - 256) / 16 : -1; }
@@ -211,15 +221,16 @@ const char* pin_name(int pin) {
 void run_ms(double ms) {
   uint64_t until = g_now + (uint64_t)(ms * 1e6);
   fprintf(stderr, "t=%.1f ms\n", now_ms());
-  while (g_now < until) { loop(); advance(BENCH_LOOP_NS); }
+  while (g_now < until) { ::bench_call_loop(); advance(BENCH_LOOP_NS); ::bench_run_tasks(); }
 }
 
 double run_until(const std::function<bool()>& cond, double max_ms) {
   uint64_t start = g_now, until = g_now + (uint64_t)(max_ms * 1e6);
   while (g_now < until) {
     if (cond()) return (g_now - start) / 1e6;
-    loop();
+    ::bench_call_loop();
     advance(BENCH_LOOP_NS);
+    ::bench_run_tasks();
   }
   return cond() ? (g_now - start) / 1e6 : -1;
 }
@@ -372,6 +383,14 @@ int analogRead(uint32_t pin) {
   return (int)std::min<long>(full, (long)mv * full / 3300);
 }
 
+uint32_t analogReadMilliVolts(uint8_t pin) {
+  advance(10000);
+  int mv = -1;
+  for (auto* d : devices()) if ((mv = d->drive_mv((int)pin)) >= 0) break;
+  if (mv < 0) mv = bench::level((int)pin) ? 3300 : 0;
+  return (uint32_t)std::max(0, std::min(3300, mv));
+}
+
 void analogWrite(uint32_t pin, int value) {
   advance(BENCH_PIN_WRITE_NS * 4);
   double period = 1e6 / g_pwm_hz;
@@ -385,9 +404,15 @@ void analogWriteFrequency(uint32_t hz) { g_pwm_hz = hz ? hz : BENCH_PWM_HZ; }
 
 unsigned long millis(void) { advance(100); return (unsigned long)(g_now / 1000000ull); }
 unsigned long micros(void) { advance(100); return (unsigned long)(g_now / 1000ull); }
-void delay(unsigned long ms) { uint64_t until = g_now + ms * 1000000ull; while (g_now < until) advance(std::min<uint64_t>(100000, until - g_now)); }
+bool bench_in_task();
+void bench_task_delay_ms(unsigned long ms);
+void delay(unsigned long ms) {
+  if (bench_in_task()) { bench_task_delay_ms(ms); return; }  // in a task, delay() is vTaskDelay(): other tasks and loop() run meanwhile
+  uint64_t until = g_now + ms * 1000000ull;
+  while (g_now < until) { advance(std::min<uint64_t>(100000, until - g_now)); bench_run_tasks(); }
+}
 void delayMicroseconds(unsigned int us) { advance(us * 1000ull); }
-void yield(void) { advance(100); }
+void yield(void) { advance(100); if (!bench_in_task()) bench_run_tasks(); }
 
 void attachInterrupt(uint32_t pin, void (*callback)(void), int mode) { g_isrs[(int)pin] = {callback, mode, false}; g_seen_level[pin] = bench::level((int)pin); }
 void detachInterrupt(uint32_t pin) { g_isrs.erase((int)pin); }
@@ -468,7 +493,7 @@ size_t HardwareSerial::write(uint8_t byte) {
   else for (auto* d : devices()) d->on_uart(port_, byte, s.baud);
   return 1;
 }
-HardwareSerial Serial(0), Serial1(1), Serial2(2), Serial3(3);
+HardwareSerial Serial(0);  // Serial1-3 come from bench_serial*.cpp in an archive, so firmware may define its own
 
 /* ---------- SPI ---------- */
 static bench::SpiState g_spi = {4000000, 0, true};
@@ -512,10 +537,22 @@ void TwoWire::begin() {}
 void TwoWire::beginTransmission(uint8_t address) { address_ = address; tx_len_ = 0; transmitting_ = true; }
 size_t TwoWire::write(uint8_t byte) { if (!transmitting_ || tx_len_ >= sizeof tx_) return 0; tx_[tx_len_++] = byte; return 1; }
 size_t TwoWire::write(const uint8_t* data, size_t length) { size_t n = 0; while (n < length && write(data[n])) ++n; return n; }
+// The first bus transfers of a scenario, so whoever reads a failed result can see what the firmware and the fakes said.
+static std::vector<std::string> g_bus;
+static void bus_log(const char* what, uint8_t address, const uint8_t* data, size_t n, const char* outcome) {
+  if (g_bus.size() >= 48) return;
+  char line[160];
+  int at = snprintf(line, sizeof line, "t=%.3f ms I2C %s 0x%02X %zu bytes", g_now / 1e6, what, address, n);
+  for (size_t i = 0; i < n && i < 16 && at < (int)sizeof line - 8; ++i) at += snprintf(line + at, sizeof line - at, "%s%02X", i ? " " : " [", data[i]);
+  if (n) at += snprintf(line + at, sizeof line - at, "%s]", n > 16 ? " ..." : "");
+  snprintf(line + at, sizeof line - at, " %s", outcome);
+  g_bus.push_back(line);
+}
 uint8_t TwoWire::endTransmission(bool) {
   transmitting_ = false;
   advance((uint64_t)(tx_len_ + 1) * 9ull * 1000000000ull / (hz_ ? hz_ : 100000) + 20000);
-  for (auto* d : devices()) if (d->on_i2c_write(address_, tx_, tx_len_, hz_)) return 0;
+  for (auto* d : devices()) if (d->on_i2c_write(address_, tx_, tx_len_, hz_)) { bus_log("write", address_, tx_, tx_len_, "acked"); return 0; }
+  bus_log("write", address_, tx_, tx_len_, "no device acked");
   return 2;
 }
 uint8_t TwoWire::requestFrom(uint8_t address, size_t quantity, bool) {
@@ -523,6 +560,9 @@ uint8_t TwoWire::requestFrom(uint8_t address, size_t quantity, bool) {
   if (quantity > sizeof rx_) quantity = sizeof rx_;
   advance((uint64_t)(quantity + 1) * 9ull * 1000000000ull / (hz_ ? hz_ : 100000) + 20000);
   for (auto* d : devices()) { size_t n = d->on_i2c_read(address, rx_, quantity, hz_); if (n) { rx_len_ = n; break; } }
+  char asked[32];
+  snprintf(asked, sizeof asked, "(asked for %zu)", quantity);
+  bus_log("read", address, rx_, rx_len_, rx_len_ ? asked : "no device answered");
   return (uint8_t)rx_len_;
 }
 int TwoWire::available() { return (int)(rx_len_ - rx_pos_); }
@@ -558,7 +598,7 @@ int main(int argc, char** argv) {
   g_limit_ns = 30ull * 60ull * 1000000000ull;  // 30 simulated minutes at most
   std::string error;
   try {
-    setup();
+    try { setup(); } catch (bench_loop_task_deleted&) { g_loop_deleted = true; }
     scenarios()[index]->run();
   } catch (std::exception& e) {
     error = e.what();
@@ -569,6 +609,164 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < g_measures.size(); ++i) printf("%s{\"name\":%s,\"value\":%.6g,\"unit\":%s}", i ? "," : "", json(g_measures[i].name).c_str(), g_measures[i].value, json(g_measures[i].unit).c_str());
   printf("],\"screens\":[");
   for (size_t i = 0; i < g_screens.size(); ++i) printf("%s%s", i ? "," : "", json(g_screens[i]).c_str());
+  printf("],\"bus\":[");
+  for (size_t i = 0; i < g_bus.size(); ++i) printf("%s%s", i ? "," : "", json(g_bus[i]).c_str());
   printf("],\"serial\":%s}\n", json(g_ports[0].sent.size() > 4000 ? g_ports[0].sent.substr(g_ports[0].sent.size() - 4000) : g_ports[0].sent).c_str());
   return 0;
 }
+
+
+/* ---------- ESP32 hardware timers and LEDC ---------- */
+struct hw_timer_s {
+  uint64_t tick_ns = 1000;   // one count, from the timer's frequency
+  uint64_t start_ns = 0;     // bench time when the count was zero
+  uint64_t alarm = 0;        // counts until the alarm
+  uint64_t next_ns = 0;
+  bool reload = false, armed = false, running = true;
+  void (*fn)(void) = nullptr;
+};
+static std::vector<hw_timer_s*>& timers() { static std::vector<hw_timer_s*> t; return t; }
+static void arm(hw_timer_t* t) { if (t && t->alarm) { t->armed = true; t->next_ns = g_now + t->alarm * t->tick_ns; } }
+
+void bench_fire_timers() {
+  static bool inside = false;
+  if (inside || timers().empty()) return;
+  inside = true;
+  for (auto* t : timers()) {
+    int guard = 0;
+    while (t->armed && t->running && t->fn && g_now >= t->next_ns && guard++ < 64) {
+      if (g_irq_on && !g_in_isr) { g_in_isr = true; t->fn(); g_in_isr = false; }
+      if (t->reload) t->next_ns += t->alarm * t->tick_ns; else t->armed = false;
+    }
+  }
+  inside = false;
+}
+
+hw_timer_t* timerBegin(uint32_t frequency) {
+  auto* t = new hw_timer_s();
+  t->tick_ns = frequency ? (uint64_t)(1e9 / frequency) : 1000;
+  if (!t->tick_ns) t->tick_ns = 1;
+  t->start_ns = g_now;
+  timers().push_back(t);
+  return t;
+}
+hw_timer_t* timerBegin(uint8_t, uint16_t divider, bool) { return timerBegin(divider ? 80000000u / divider : 1000000u); }  // 80 MHz APB clock
+void timerAttachInterrupt(hw_timer_t* t, void (*fn)(void)) { if (t) t->fn = fn; }
+void timerAttachInterrupt(hw_timer_t* t, void (*fn)(void), bool) { timerAttachInterrupt(t, fn); }
+void timerDetachInterrupt(hw_timer_t* t) { if (t) t->fn = nullptr; }
+void timerAlarm(hw_timer_t* t, uint64_t value, bool autoreload, uint64_t) { if (!t) return; t->alarm = value; t->reload = autoreload; arm(t); }
+void timerAlarmWrite(hw_timer_t* t, uint64_t value, bool autoreload) { if (!t) return; t->alarm = value; t->reload = autoreload; }
+void timerAlarmEnable(hw_timer_t* t) { arm(t); }
+void timerAlarmDisable(hw_timer_t* t) { if (t) t->armed = false; }
+void timerStart(hw_timer_t* t) { if (t) t->running = true; }
+void timerStop(hw_timer_t* t) { if (t) t->running = false; }
+void timerEnd(hw_timer_t* t) { if (t) { t->running = false; t->armed = false; } }
+void timerWrite(hw_timer_t* t, uint64_t value) { if (t) t->start_ns = g_now - value * t->tick_ns; }
+uint64_t timerRead(hw_timer_t* t) { return t ? (g_now - t->start_ns) / t->tick_ns : 0; }
+
+static std::map<int, int>& ledc_pin_of() { static std::map<int, int> m; return m; }   // v2 channel -> pin
+static std::map<int, uint32_t>& ledc_duty() { static std::map<int, uint32_t> m; return m; }
+static std::map<int, int>& ledc_bits() { static std::map<int, int> m; return m; }
+bool ledcAttach(uint8_t pin, uint32_t, uint8_t resolution) { ledc_bits()[pin] = resolution; pinMode(pin, OUTPUT); return true; }
+bool ledcAttachChannel(uint8_t pin, uint32_t freq, uint8_t resolution, int8_t channel) { ledc_pin_of()[channel] = pin; return ledcAttach(pin, freq, resolution); }
+uint32_t ledcSetup(uint8_t channel, uint32_t freq, uint8_t resolution) { ledc_bits()[1000 + channel] = resolution; return freq; }
+void ledcAttachPin(uint8_t pin, uint8_t channel) { ledc_pin_of()[channel] = pin; ledc_bits()[pin] = ledc_bits().count(1000 + channel) ? ledc_bits()[1000 + channel] : 8; pinMode(pin, OUTPUT); }
+bool ledcWrite(uint8_t key, uint32_t duty) {
+  int pin = ledc_bits().count(key) ? key : (ledc_pin_of().count(key) ? ledc_pin_of()[key] : key);
+  int bits = ledc_bits().count(pin) ? ledc_bits()[pin] : 8;
+  ledc_duty()[pin] = duty;
+  long scaled = bits > 8 ? (long)(duty >> (bits - 8)) : (long)(duty << (8 - bits));
+  analogWrite(pin, (int)(scaled > 255 ? 255 : scaled));
+  return true;
+}
+uint32_t ledcRead(uint8_t key) { int pin = ledc_bits().count(key) ? key : (ledc_pin_of().count(key) ? ledc_pin_of()[key] : key); return ledc_duty().count(pin) ? ledc_duty()[pin] : 0; }
+bool ledcDetach(uint8_t pin) { ledc_bits().erase(pin); return true; }
+
+
+// FreeRTOS tasks. Each task has its own thread, but only one thread ever runs: the sketch hands the bench to a due task
+// at a safe point and waits until the task waits (vTaskDelay, delay, taskYIELD) or ends, so runs stay repeatable.
+namespace {
+struct bench_task_exit {};
+struct BenchTask { TaskFunction_t code; void* param; uint64_t wake; bool running; bool done; std::string error; };
+std::mutex& task_mutex() { static auto* m = new std::mutex; return *m; }   // never destroyed: idle task threads still wait on them at exit
+std::condition_variable& task_cv() { static auto* c = new std::condition_variable; return *c; }
+std::vector<BenchTask*>& tasks() { static auto* v = new std::vector<BenchTask*>; return *v; }
+thread_local BenchTask* t_current = nullptr;
+bool g_scheduling = false;
+int g_loop_handle = 0;
+
+void task_body(BenchTask* t) {
+  { std::unique_lock<std::mutex> lock(task_mutex()); task_cv().wait(lock, [t] { return t->running; }); }
+  t_current = t;
+  try { t->code(t->param); } catch (bench_task_exit&) {} catch (std::exception& e) { t->error = e.what(); } catch (...) { t->error = "a task crashed"; }
+  std::unique_lock<std::mutex> lock(task_mutex());
+  t->done = true;
+  t->running = false;
+  task_cv().notify_all();
+}
+
+void task_hand_back(BenchTask* t) {  // on a task's thread: give the bench back to the sketch, then wait for the next turn
+  std::unique_lock<std::mutex> lock(task_mutex());
+  t->running = false;
+  task_cv().notify_all();
+  task_cv().wait(lock, [t] { return t->running; });
+}
+}  // namespace
+
+bool bench_in_task() { return t_current != nullptr; }
+
+void bench_task_delay_ms(unsigned long ms) {
+  t_current->wake = g_now + (uint64_t)ms * 1000000ull;
+  task_hand_back(t_current);
+}
+
+void bench_run_tasks() {
+  if (t_current || g_scheduling || tasks().empty()) return;
+  g_scheduling = true;
+  std::string error;
+  for (size_t i = 0; i < tasks().size() && error.empty(); ++i) {  // by index: a task may create more tasks
+    BenchTask* t = tasks()[i];
+    if (t->done || t->wake > g_now) continue;
+    std::unique_lock<std::mutex> lock(task_mutex());
+    t->running = true;
+    task_cv().notify_all();
+    task_cv().wait(lock, [t] { return !t->running; });
+    error.swap(t->error);
+  }
+  g_scheduling = false;
+  if (!error.empty()) throw std::runtime_error(error);  // a task hitting the time limit, say, ends the scenario as it would in loop()
+}
+
+void bench_call_loop() {
+  if (g_loop_deleted) return;
+  try { loop(); } catch (bench_loop_task_deleted&) { g_loop_deleted = true; }
+}
+
+BaseType_t xTaskCreate(TaskFunction_t code, const char*, uint32_t, void* param, UBaseType_t, TaskHandle_t* handle) {
+  if (!code) return pdFAIL;
+  BenchTask* t = new BenchTask{code, param, g_now, false, false, ""};
+  tasks().push_back(t);
+  std::thread(task_body, t).detach();
+  if (handle) *handle = t;
+  return pdPASS;
+}
+BaseType_t xTaskCreatePinnedToCore(TaskFunction_t code, const char* name, uint32_t stack, void* param, UBaseType_t priority, TaskHandle_t* handle, BaseType_t) {
+  return xTaskCreate(code, name, stack, param, priority, handle);
+}
+void vTaskDelete(TaskHandle_t task) {
+  if (t_current && (task == nullptr || task == t_current)) throw bench_task_exit{};  // never returns, as on the chip
+  if (task == nullptr || task == &g_loop_handle) throw bench_loop_task_deleted{};
+  static_cast<BenchTask*>(task)->done = true;  // another task, waiting for its turn: it never gets one again
+}
+void vTaskDelay(TickType_t ticks) {
+  if (t_current) bench_task_delay_ms(ticks * portTICK_PERIOD_MS);
+  else delay(ticks * portTICK_PERIOD_MS);
+}
+void vTaskDelayUntil(TickType_t* previous, TickType_t increment) {
+  TickType_t target = *previous + increment, now = xTaskGetTickCount();
+  if ((int32_t)(target - now) > 0) vTaskDelay(target - now);
+  *previous = target;
+}
+TickType_t xTaskGetTickCount(void) { return (TickType_t)(g_now / (1000000ull * portTICK_PERIOD_MS)); }
+TaskHandle_t xTaskGetCurrentTaskHandle(void) { return t_current ? (TaskHandle_t)t_current : (TaskHandle_t)&g_loop_handle; }
+void taskYIELD(void) { if (t_current) bench_task_delay_ms(0); else yield(); }

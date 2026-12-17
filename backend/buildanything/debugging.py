@@ -9,7 +9,7 @@ import re
 import uuid
 from typing import Any
 
-from pydantic import BaseModel, Field
+from .schema import BaseModel, Field
 
 from .gateway import Gateway
 from .ledger import Actor, Ledger, LedgerError

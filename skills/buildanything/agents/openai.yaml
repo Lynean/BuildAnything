@@ -1,0 +1,4 @@
+interface:
+  display_name: "BuildAnything"
+  short_description: "Co-build hardware, firmware, and software projects"
+  default_prompt: "Use $buildanything to turn my project goal into a working, evidence-backed design or implementation."

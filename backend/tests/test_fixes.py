@@ -335,6 +335,15 @@ async def test_a_concept_question_cannot_add_parts_to_the_design(tmp_path):
     assert names == ["WebSearchTool"]
 
 
+def test_a_department_sees_only_its_own_open_gate_checks(led, monkeypatch):
+    from buildanything import gatereport, gates
+
+    monkeypatch.setattr(gates, "current_gate", lambda state: "G4")
+    monkeypatch.setattr(gatereport, "blockers", lambda gate, state, ledger: [("Mechanical", "Add M-16 to the CAD."), ("Electrical", "Fetch a datasheet."), ("You", "Set the budget.")])
+    seen = hq._department_state(led, "Mechanical", hq.Services(None))["open_gate_checks"]
+    assert seen["gate"] == "G4" and seen["yours"] == ["Add M-16 to the CAD."]
+
+
 def test_other_departments_see_the_latest_view_not_the_first(led):
     hq._say(led, "Electrical", "agent", "First idea")
     hq._say(led, "Electrical", "agent", "Final idea")
@@ -503,7 +512,8 @@ def test_the_same_servo_can_fill_several_items(led):
     assert "id" in tool("MG996R", "r", "Base servo") and "id" in tool("MG996R", "r", "Elbow servo")
 
 
-@pytest.mark.parametrize("number, text, expected", [("TowerPro MG996R", "MG996R servo specifications", True), ("ESP32-C6-DevKitC-1 (identity provisional)", "ESP32-C6 Series Datasheet", True), ("MG996R", "An unrelated op amp LM358", False)])
+@pytest.mark.parametrize("number, text, expected", [("TowerPro MG996R", "MG996R servo specifications", True), ("ESP32-C6-DevKitC-1 (identity provisional)", "ESP32-C6 Series Datasheet", True), ("MG996R", "An unrelated op amp LM358", False),
+                                                     ("Vishay CRCW060310K0FKEA", "D/CRCW e3 thick film chip resistors D11/CRCW0603 e3", True), ("Vishay CRCW060310K0FKEA", "D/CRCW e3 thick film chip resistors D12/CRCW0805 e3", False)])
 def test_a_brand_or_board_name_does_not_hide_the_part(number, text, expected):
     from buildanything import datasheets
 
@@ -511,7 +521,7 @@ def test_a_brand_or_board_name_does_not_hide_the_part(number, text, expected):
 
 
 @pytest.mark.asyncio
-async def test_a_new_wiring_draft_replaces_the_old_one(led):
+async def test_a_new_wiring_draft_never_drops_confirmed_wiring(led):
     from buildanything import electrical_api as ea
 
     a, b = component(led, "C6"), component(led, "SERVO")
@@ -521,8 +531,29 @@ async def test_a_new_wiring_draft_replaces_the_old_one(led):
         async def run(self, **_):
             return ea.DesignOut(nets=[ea.NetIn(name="NEW", kind="signal", nominal_v=3.3, members=[ea.Member(component=a, pin="GPIO5", role="output"), ea.Member(component=b, pin="SIG", role="input")])], notes=[])
 
-    await ea.design_connections(led, Draft())
-    assert not led.state().of_type("net", "confirmed") and led.state().of_type("net", "proposed")[0]["fields"]["name"] == "NEW"
+    result = await ea.design_connections(led, Draft())
+    assert [n["fields"]["name"] for n in led.state().of_type("net", "confirmed")] == ["OLD"]
+    assert led.state().of_type("net", "proposed")[0]["fields"]["name"] == "NEW" and result["kept"] == ["OLD"]
+
+
+@pytest.mark.asyncio
+async def test_a_changed_net_replaces_the_confirmed_one_only_once_confirmed(led):
+    from buildanything import electrical_api as ea
+
+    a, b = component(led, "C6"), component(led, "SERVO")
+    net(led, "SIG", [{"component": a, "pin": "GPIO4", "role": "output"}, {"component": b, "pin": "SIG", "role": "input"}])
+    old_id = led.state().of_type("net", "confirmed")[0]["id"]
+
+    class Draft:
+        async def run(self, **_):
+            same = ea.NetIn(name="SIG", kind="signal", nominal_v=3.3, members=[ea.Member(component=a, pin="GPIO5", role="output"), ea.Member(component=b, pin="SIG", role="input")])
+            return ea.DesignOut(nets=[same], notes=[])
+
+    result = await ea.design_connections(led, Draft())
+    new = led.state().of_type("net", "proposed")[0]
+    assert result["created"] == 1 and new["fields"]["replaces"] == old_id and led.state().records[old_id]["status"] == "confirmed"
+    led.append(HUMAN, "record.confirmed", id=new["id"])
+    assert led.state().records[old_id]["status"] == "superseded"
 
 
 # ---- Fourth run
@@ -921,23 +952,44 @@ async def test_every_thing_to_buy_needs_a_price_and_a_budget(led):
 
 
 @pytest.mark.asyncio
-async def test_code_writes_per_reply_are_capped(led, monkeypatch):
+async def test_code_writes_per_reply_stop_at_the_spend_cap_or_the_ceiling(led, monkeypatch):
+    from buildanything import effort
+
     calls = []
 
-    async def fake(*args, **kwargs):
+    async def free(*args, **kwargs):
         calls.append(args)
         return {"written": []}
 
-    monkeypatch.setattr(hq.software, "generate", fake)
+    monkeypatch.setattr(hq.software, "generate", free)
     write_code = tool_named(led, "Software", "write_code")
-    for _ in range(hq.MAX_CODE_WRITES + 2):
+    for _ in range(effort.REPLY_MAX_CALLS + 2):
         result = await write_code("laptop", "g", "")
-    assert len(calls) == hq.MAX_CODE_WRITES and "error" in result
+    assert len(calls) == effort.REPLY_MAX_CALLS and "error" in result      # nearly free calls stop at the ceiling
+
+    calls.clear()
+
+    async def costly(*args, **kwargs):
+        calls.append(args)
+        led.append(Actor.system("gateway"), "spend.recorded", agent="software", area="Software", tier="Standard", model="m", usd=effort.REPLY_CAP_USD / 2 + 0.01, requests=1, input=1, output=1)
+        return {"written": []}
+
+    monkeypatch.setattr(hq.software, "generate", costly)
+    write_code = tool_named(led, "Software", "write_code")                   # a new reply starts its own count
+    for _ in range(5):
+        result = await write_code("laptop", "g", "")
+    assert len(calls) == 2 and "cap" in result["error"]                       # two expensive calls reach the reply's cap
 
 
-def test_the_procedure_reaches_every_lead_and_only_leads():
-    assert "# Standard procedure" in agent_specs.system_prompt(agent_specs.SPECS["lead_electrical"])
-    assert "# Standard procedure" not in agent_specs.system_prompt(agent_specs.SPECS["datasheet"])
+def test_every_prompt_is_a_one_line_role_and_an_example_and_hard_limits_reach_only_hardware_agents():
+    """Owner, 2026-12-07: a system prompt is the role in one line plus one example; rules live on fields, tools and checks."""
+    for spec in agent_specs.SPECS.values():
+        role, sep, example = spec.role.partition(" Example: ")
+        assert sep and role.startswith("You are") and "\n" not in spec.role and len(spec.role) < 900, spec.id
+    assert agent_specs.HARD_LIMITS in agent_specs.system_prompt(agent_specs.SPECS["lead_electrical"])
+    assert agent_specs.HARD_LIMITS in agent_specs.system_prompt(agent_specs.SPECS["firmware"])
+    assert agent_specs.HARD_LIMITS not in agent_specs.system_prompt(agent_specs.SPECS["datasheet"])
+    assert "# Limit kinds" in agent_specs.system_prompt(agent_specs.SPECS["datasheet"])      # reference lists still arrive
 
 
 def test_a_declared_pyserial_covers_import_serial(led):
@@ -1754,6 +1806,7 @@ def test_usb_serial_pins_do_not_need_naming_in_the_code(led):
 def test_writing_a_pin_before_pinmode_is_caught(led):
     agreed(led, "TFT_BACKLIGHT")
     board_code(led, "void setup() { digitalWrite(BA_PIN_TFT_BACKLIGHT, 1); pinMode(BA_PIN_TFT_BACKLIGHT, 1); }\n")
+    write(led, "board", "platformio.ini", "[env:d]\nplatform = ststm32\nboard = b\n")  # the write is lost on STM32
     assert any("before pinMode" in p for p in fw.pin_problems(led.root, led.state()))
 
 
@@ -2109,3 +2162,623 @@ def test_parts_the_person_already_has_arent_on_the_buying_list() -> None:
     assert is_owned(part("Existing 3D-printed part")) and is_owned(part("Already owned servo"))
     assert to_buy_part(part("Existing or purchased padded support")) and not is_owned(part("Existing or purchased padded support"))
     assert to_buy_part(part("Purchased off the shelf")) and not is_owned(part("3D printed in PLA"))
+
+
+@pytest.mark.asyncio
+async def test_reading_a_datasheet_skips_limits_without_numbers_and_ones_already_held(led, monkeypatch, tmp_path):
+    from buildanything import datasheets as ds
+
+    part = component(led, "CRCW060310K0FKEA")
+    monkeypatch.setattr(ds, "page_texts", lambda path: ["Resistance range 1 to 10M ohm; operating voltage 75 V; tolerance 5 %; 1 %"])
+    monkeypatch.setattr(ds, "select_pages", lambda texts: [0])
+    monkeypatch.setattr(ds, "one_page_pdf", lambda path, index: b"%PDF-1.4")
+    rows = [ds.Row(kind="other", label="Operating voltage", min=None, typ=None, max=75.0, unit="V", conditions=None),
+            ds.Row(kind="other", label="Resistance tolerance", min=None, typ=None, max=None, unit="%", conditions="5 %; 1 %")]
+
+    class Reader:
+        async def run(self, **_):
+            return ds.Extraction(rows=rows)
+
+    first = await ds.extract_component(led, Reader(), part, {"id": "dat_1"}, tmp_path / "x.pdf")
+    again = await ds.extract_component(led, Reader(), part, {"id": "dat_1"}, tmp_path / "x.pdf")
+    assert (first["created"], first["skipped"]) == (1, 1) and (again["created"], again["skipped"]) == (0, 2)
+    assert [p["fields"]["label"] for p in led.state().of_type("parameter")] == ["Operating voltage"]
+
+
+def test_retiring_or_rejecting_a_part_drops_its_unreviewed_limits(led):
+    kept, retired, rejected = (component(led, n) for n in ("TPS259474L", "UBEC-5A", "D24V10F5"))
+    limits = {c: led.propose(Actor.agent("datasheet"), "parameter", component=c, kind="other", label="Output current", typ=5000.0) for c in (kept, retired, rejected)}
+    reviewed = led.propose(Actor.agent("datasheet"), "parameter", component=retired, kind="other", label="Input voltage", max=26.0)
+    led.append(HUMAN, "record.confirmed", id=reviewed)
+    led.append(HUMAN, "record.superseded", id=retired)
+    led.append(HUMAN, "record.rejected", id=rejected)
+    state = led.state()
+    assert [state.records[limits[c]]["status"] for c in (kept, retired, rejected)] == ["proposed", "superseded", "superseded"]
+    assert state.records[reviewed]["status"] == "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_a_crashing_tool_tells_the_agent_the_real_cause():
+    from buildanything import gateway as gw_mod
+
+    def broken(device: str) -> dict:
+        """A tool with a bug."""
+        raise KeyError("app_layer")
+
+    try:
+        broken("xiao")
+    except KeyError as exc:
+        out = gw_mod._tool_failure(None, exc)
+    assert "KeyError" in str(out) and "app_layer" in str(out) and "test_fixes.py" in str(out)
+
+
+def test_arduino_board_pin_labels_count_as_agreed_pins(led):
+    mcu, adapter = component(led, "XIAO ESP32S3"), component(led, "Bus adapter")
+    net(led, "UART_TX", [{"component": mcu, "pin": "D6", "role": "output", "is_controller": True}, {"component": adapter, "pin": "RX", "role": "input"}])
+    net(led, "Battery sense", [{"component": adapter, "pin": "OUT", "role": "output"}, {"component": mcu, "pin": "a0", "role": "input"}])
+    net(led, "Status", [{"component": mcu, "pin": "GPIO21", "role": "output"}, {"component": adapter, "pin": "D2", "role": "input"}])
+    assert fw.pin_defines(led.state()) == {"UART_TX": "D6", "BATTERY_SENSE": "A0", "STATUS": "21"}
+
+
+def test_the_bench_fakes_a_part_on_a_uart_but_not_the_usb_link(led, tmp_path):
+    from buildanything import benchwriter as bw
+
+    mcu, adapter, bridge = component(led, "XIAO ESP32S3"), component(led, "Waveshare Bus Servo Adapter"), component(led, "CH340 USB bridge")
+    net(led, "UART_TX", [{"component": mcu, "pin": "D6", "role": "output"}, {"component": adapter, "pin": "RX", "role": "input"}])
+    net(led, "USB_SERIAL_TX", [{"component": mcu, "pin": "GPIO43", "role": "output"}, {"component": bridge, "pin": "RXD", "role": "input"}])
+    faked = [p["component"]["fields"]["part_number"] for p in bw.parts_for(led.state(), tmp_path, "xiao")]
+    assert faked == ["Waveshare Bus Servo Adapter"]
+
+
+def test_the_activity_feed_shows_agent_calls_and_folds_repeated_failures(led):
+    from buildanything import workflow as wf
+
+    gw = Actor.system("gateway")
+    for n in range(3):  # the same job failing three times in a row reads as one row
+        led.append(Actor.system("hq"), "job.started", id=f"j{n}", department="Electrical", title="Fetch the battery datasheet", items=["Fetch it"])
+        led.append(gw, "spend.recorded", agent="lead_electrical", area="Electrical", tier="Fast", model="m", usd=0.01, requests=1)
+        led.append(gw, "spend.recorded", agent="router", area="Headquarters", tier="Fast", model="m", usd=0.0001, requests=1)
+        led.append(Actor.agent("electrical"), "report.filed", department="Electrical", type="BLOCKED", done=[], evidence=[])
+        led.append(Actor.system("hq"), "job.finished", id=f"j{n}", department="Electrical", title="Fetch the battery datasheet", outcome="FAILED", seconds=3)
+    led.append(gw, "spend.recorded", agent="mentor", area="Mentor", tier="Fast", model="m", usd=0.002, requests=1)
+    feed = wf.agent_calls(led)
+    rows = feed["rows"]
+    assert [(r["kind"], r["agent"], r["count"]) for r in rows] == [("call", "mentor", 1), ("job", "Electrical", 3)]
+    job = rows[1]
+    assert job["outcome"] == "FAILED" and round(job["usd"], 3) == 0.03 and len(job["attempts"]) == 3 and job["report"]["type"] == "BLOCKED"
+    assert all(c["agent"] != "router" for c in job["calls"]) and feed["total"] == 4
+
+
+def test_a_part_named_only_by_its_ratings_needs_no_documents(led):
+    from buildanything import documents
+
+    lipo = led.propose(ELECTRICAL, "component", part_number="2S 350 mAh LiPo, minimum 20C continuous discharge", role="battery")
+    ubec = led.propose(ELECTRICAL, "component", part_number="Generic 5 A UBEC, 2-6S input", role="servo regulator")
+    imu = led.propose(ELECTRICAL, "component", part_number="BNO085", role="IMU")
+    for rid in (lipo, ubec, imu):
+        led.append(HUMAN, "record.confirmed", id=rid)
+    lacking = {part for part, _need in documents.missing(led, led.state())}
+    assert lacking == {"BNO085", "2S 350 mAh LiPo, minimum 20C continuous discharge"}  # a battery is a safety item: the person decides
+    assert not documents.spec_only("AP2112K-3.3") and not documents.spec_only("XT30 connector") and documents.spec_only("100 nF ceramic capacitor")
+
+
+def test_a_tool_crash_shows_on_the_job_that_hit_it(led):
+    from buildanything import gateway, workflow as wf
+
+    led.append(Actor.system("hq"), "job.started", id="j1", department="Electrical", title="Read limits", items=[])
+
+    class Budget:
+        ledger = led
+        spec = type("S", (), {"area": "Electrical", "name": "lead_electrical"})()
+
+    message = gateway._crash_reporter(Budget(), "read_limits")(None, KeyError("min"))
+    led.append(Actor.system("hq"), "job.finished", id="j1", department="Electrical", title="Read limits", outcome="PARTIAL", seconds=2)
+    row = wf.agent_calls(led)["rows"][0]
+    assert "KeyError" in message and row["crashes"] and row["crashes"][0].startswith("read_limits: The tool crashed with KeyError")
+
+
+def test_a_whole_series_range_is_not_stored_as_this_parts_limit():
+    from buildanything.datasheets import Row, series_range
+
+    row = lambda **k: Row(**{"kind": "other", "label": "x", "min": None, "typ": None, "max": None, "unit": "V", "conditions": None, **k})
+    assert series_range(row(label="Rated voltage range", min=6.3, max=100))
+    assert series_range(row(label="Capacitance available", min=1, max=470, unit="uF"))
+    assert series_range(row(applies_to="whole_series", label="Rated voltage", max=50))
+    assert not series_range(row(kind="op_supply_v", label="Operating supply voltage range", min=1.8, max=3.6))
+    assert not series_range(row(label="Rated voltage", max=16))
+
+
+def test_a_limit_printed_in_another_unit_still_counts_as_on_the_page():
+    from buildanything.datasheets import Row, value_on_page
+
+    row = Row(kind="stall_current_ma", label="Stall current", min=None, typ=1000.0, max=None, unit="mA", conditions="6 V")
+    assert value_on_page(row, "Stall Current (at locked) 0.8A 1.0A")
+    assert not value_on_page(row, "Stall current 1 per servo")          # a bare 1 with no unit isn't proof
+    assert not value_on_page(row, "Stall Current 1.0V")                  # wrong unit family
+    volts = Row(kind="op_supply_v", label="Supply", min=None, typ=None, max=7.4, unit="V", conditions=None)
+    assert value_on_page(volts, "Input voltage 4V-7.4V") and value_on_page(volts.model_copy(update={"max": 7400.0, "unit": "mV"}), "Input voltage 4V-7.4V")
+
+
+def test_a_test_written_before_its_requirement_was_reworded_is_flagged_and_can_be_rewritten_or_kept(tmp_path):
+    from buildanything import traceability as tr
+    from buildanything.engine import BuildAnythingEngine
+    from buildanything.ledger import Actor
+
+    eng = BuildAnythingEngine(root=tmp_path)
+    pid = eng.create_project(name="Lamp", aim="A", scope="Mechanical")["id"]
+    led = eng.ledger(pid)
+    old = led.propose(Actor.human(), "requirement", key="R1", text="Knee servos 25 mm apart")
+    led.append(Actor.human(), "record.confirmed", id=old)
+    t1 = led.propose(Actor.agent("controller"), "test", key="T1", title="Measure", covers=["R1"], owner="Mechanical", stage="design", procedure="Measure", pass_if="25 mm", automatic="none", uses=[])
+    led.append(Actor.human(), "record.confirmed", id=t1)
+    assert not tr.outdated_tests(led)
+    new = led.propose(Actor.human(), "requirement", key="R1", text="Use the approved v0.5 layout", replaces=old)
+    led.append(Actor.human(), "record.confirmed", id=new)
+    led.append(Actor.system("headquarters"), "record.superseded", id=old)
+    view = tr.view(led)
+    assert view["tests"][0]["state"] == "outdated" and view["rows"][0]["status"] == "retest"
+    tr.keep_test(led, t1, Actor.human())
+    assert not tr.outdated_tests(led) and tr.view(led)["tests"][0]["state"] == "not_tested"
+    tr.rewrite_test(led, t1, Actor.human())
+    assert [r["fields"]["key"] for r in tr.uncovered(led.state())] == ["R1"]  # a retired test no longer covers it, so a new one is planned
+
+
+async def test_a_requirement_left_without_a_test_later_is_planned_once_more(led):
+    req = led.propose(Actor.agent("controller"), "requirement", key="R5", text="Fits in a 10 cm cube.", verification="Measure")
+    led.append(HUMAN, "record.confirmed", id=req)
+    t = led.propose(Actor.agent("controller"), "test", key="T1", title="Measure", covers=["R5"], owner="Mechanical", stage="design", procedure="Measure", pass_if="<= 100 mm", automatic="none", uses=[])
+    led.append(HUMAN, "record.confirmed", id=t)
+    opened(led)  # the first planning run already happened
+    seen = []
+
+    class Planner:
+        async def run(self, *, agent, values, **_):
+            seen.append([r["key"] for r in values["requirements"]])
+            return tr.TestPlan(tests=[], cannot_test=["R5: not this time"])
+
+    await hq.advance(led, Planner(), hq.Services(None))
+    assert seen == []  # covered: nothing to plan
+    tr.rewrite_test(led, t, HUMAN)
+    await hq.advance(led, Planner(), hq.Services(None))
+    await hq.advance(led, Planner(), hq.Services(None))
+    assert seen == [["R5"]]  # planned once after the test was retired, not again
+
+
+def test_open_change_requests_wait_in_the_inbox_and_can_be_decided_there(tmp_path):
+    import asyncio
+
+    from buildanything import changes as ch, mechanical as mech
+    from buildanything.engine import BuildAnythingEngine
+
+    eng = BuildAnythingEngine(root=tmp_path)
+    pid = eng.create_project(name="Arm", aim="A small arm", scope="Mechanical")["id"]
+    led = eng.ledger(pid)
+    mech.add_part(led, {"number": "P1", "name": "Bracket", "material": "PLA", "process": "3D print", "qty": 1, "mass_g": 10.0, "unit_cost": 1.0}, Actor.human())
+    cid = ch.propose(led, "Stronger", "PLA creeps under load", "part", "P1", {"material": "PETG"}, Actor.human())
+    waiting = next(i for i in asyncio.run(eng.inbox_action(pid))["items"] if i["id"] == cid)
+    assert waiting["decisions"] == [] and "review" in waiting["summary"].lower()      # not decidable until Headquarters has reviewed it
+
+    class Reviewer:
+        async def run(self, **_):
+            return ch.ChangeReview(recommendation="approve", summary="Fine.", risks=[], missed=[])
+
+    asyncio.run(ch.review(led, Reviewer(), cid))
+    item = next(i for i in asyncio.run(eng.inbox_action(pid))["items"] if i["id"] == cid)
+    assert item["kind"] == "change" and item["decisions"] == ["approve", "reject"] and "Stronger" in item["summary"]
+    out = asyncio.run(eng.inbox_action(pid, "decide", {"decisions": [{"id": cid, "decision": "approve"}]}))
+    assert out["ok"] == 1, out
+    assert next(c for c in ch.view(led) if c["id"] == cid)["status"] == "approved"
+    assert not [i for i in asyncio.run(eng.inbox_action(pid))["items"] if i["id"] == cid]
+
+
+def test_mission_control_wakes_when_another_process_writes_the_ledger(tmp_path, monkeypatch):
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from buildanything import api as api_mod, headquarters as hq_mod
+
+    led = Ledger(tmp_path / "duck")
+    led.append(Actor.human(), "project.created", name="Duck", aim="Walk", scope="All")
+    looked: list[str] = []
+    monkeypatch.setattr(api_mod, "WATCH_SECONDS", 0.05)
+    monkeypatch.setattr(api_mod, "RESUME_SECONDS", 0.0)       # this test is about outside writes, not resuming at startup
+    monkeypatch.setattr(hq_mod, "next_action", lambda ledger: looked.append(ledger.root.name))
+    monkeypatch.setattr(hq_mod, "autoconfirm_sweep", lambda ledger: None)
+    with TestClient(api_mod.create_app(root=tmp_path, autorun=True)):
+        time.sleep(0.3)
+        assert looked == []                                   # nothing changed yet
+        time.sleep(0.05)
+        led.append(Actor.human(), "note.added", text="written by the CLI")
+        deadline = time.time() + 5
+        while not looked and time.time() < deadline:
+            time.sleep(0.05)
+    assert looked and looked[0] == "duck"
+
+
+def test_the_mission_control_script_parses():
+    """A syntax error in app.js leaves Mission Control blank, and no Python test would notice."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is not installed")
+    script = Path(__file__).resolve().parents[1] / "buildanything" / "ui" / "app.js"
+    done = subprocess.run([node, "--check", str(script)], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+
+
+def test_mission_control_pages_are_rechecked_on_every_load(tmp_path):
+    from fastapi.testclient import TestClient
+
+    client = TestClient(api.create_app(root=tmp_path))
+    for path in ("/", "/ui/app.js"):
+        response = client.get(path)
+        assert response.status_code == 200 and response.headers.get("cache-control") == "no-cache", path
+
+
+def test_a_bench_waiting_on_a_failed_firmware_build_is_not_pending():
+    from buildanything import ci
+
+    wanted = [("Firmware:dev", "f1"), ("Bench:dev", "b1")]
+    assert ci._runnable(wanted, {}) == [("Firmware:dev", "f1")]
+    assert ci._runnable(wanted, {("Firmware:dev", "f1"): {"ok": False}}) == []                 # nothing to do until the firmware is fixed
+    assert ci._runnable(wanted, {("Firmware:dev", "f1"): {"ok": True}}) == [("Bench:dev", "b1")]
+    assert ci._runnable(wanted, {("Firmware:dev", "f0"): {"ok": True}}) == [("Firmware:dev", "f1")]   # an old build doesn't count
+
+
+def test_an_unknown_board_name_keeps_the_devices_board_or_suggests_real_ones(tmp_path, monkeypatch):
+    from buildanything import firmware
+
+    monkeypatch.setattr(firmware, "board_catalog", lambda: {"seeed_xiao_esp32s3": {"platform": "espressif32", "framework": "arduino"},
+                                                            "seeed_xiao_esp32c3": {"platform": "espressif32", "framework": "arduino"}})
+    with pytest.raises(ValueError, match="Did you mean seeed_xiao_esp32s3"):
+        firmware.resolve_board(tmp_path, "dev", "seeed_xiao_esp32s3_sense")      # no board yet: a plain hint, not a guess
+    firmware.write_platformio(tmp_path, "dev", "seeed_xiao_esp32s3")
+    assert firmware.resolve_board(tmp_path, "dev", "seeed_xiao_esp32s3_sense") == "seeed_xiao_esp32s3"   # the device's board is kept
+    assert firmware.resolve_board(tmp_path, "dev", "seeed_xiao_esp32c3") == "seeed_xiao_esp32c3"          # a real board still switches
+    assert firmware.resolve_board(tmp_path, "dev", "") == "seeed_xiao_esp32s3"
+
+
+def test_a_job_cut_off_by_a_restart_says_it_was_stopped(tmp_path):
+    import asyncio
+
+    from buildanything import jobs
+    from buildanything.ledger import Ledger
+    from buildanything import workflow as wf
+
+    led = Ledger(tmp_path)
+
+    async def run():
+        async with jobs.slot(led, "Electrical", "Write the IMU driver", {"x"}):
+            await asyncio.sleep(10)
+
+    async def main():
+        task = asyncio.create_task(run())
+        await asyncio.sleep(0.05)
+        task.cancel()                                   # what shutting Mission Control down does to a running job
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(main())
+    done = [e["data"] for e in led.events() if e["kind"] == "job.finished"][-1]
+    assert done["outcome"] == "STOPPED" and "restarted" in done["reason"]
+    row = next(r for r in wf.agent_calls(led)["rows"] if r["kind"] == "job")
+    assert row["outcome"] == "STOPPED" and row["reason"] == done["reason"]
+
+
+def test_mission_control_picks_up_recent_projects_after_a_restart(tmp_path, monkeypatch):
+    import os
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from buildanything import api as api_mod, headquarters as hq_mod
+
+    for name in ("busy", "old"):
+        led = Ledger(tmp_path / name)
+        led.append(Actor.human(), "project.created", name=name, aim="Walk", scope="All")
+    old = tmp_path / "old" / "ledger" / "events.jsonl"
+    os.utime(old, (time.time() - 7200, time.time() - 7200))  # untouched for two hours
+    looked: list[str] = []
+    monkeypatch.setattr(api_mod, "WATCH_SECONDS", 60.0)
+    monkeypatch.setattr(hq_mod, "next_action", lambda ledger: looked.append(ledger.root.name))
+    monkeypatch.setattr(hq_mod, "autoconfirm_sweep", lambda ledger: None)
+    with TestClient(api_mod.create_app(root=tmp_path, autorun=True)):
+        deadline = time.time() + 5
+        while not looked and time.time() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.2)
+    assert looked == ["busy"]                                  # the recently active project resumes; the old one stays quiet
+
+
+def test_a_partial_driver_plan_keeps_the_stored_modules_pins_and_uses():
+    """Electrical planned only the IMU modules; the battery driver from the stored plan still owns its pin, and middleware may
+    still use it. Before, the check saw only the new plan and refused every partial write."""
+    from buildanything import firmware
+    from buildanything.firmware import FileOut, ModulePlan
+
+    stored = [ModulePlan(layer="driver", name="battery_adc", purpose="Battery sense", functions=["bool BatteryAdc_Read(void)"], pins=["BA_PIN_BATTERY_SENSE"]),
+              ModulePlan(layer="driver", name="bno085", purpose="IMU", functions=["bool Bno085_Init(void)"], pins=["BA_PIN_SDA", "BA_PIN_SCL"])]
+    new = [ModulePlan(layer="driver", name="bno085", purpose="IMU, now real", functions=["bool Bno085_Init(void)"], pins=["BA_PIN_SDA", "BA_PIN_SCL"]),
+           ModulePlan(layer="mid", name="sensor_bridge", purpose="Bridge", functions=["void Bridge_Poll(void)"], uses=["bno085", "battery_adc"])]
+    existing = ["src/driver/battery_adc.cpp", "src/driver/bno085.cpp", "src/mid/sensor_bridge.cpp"]
+    pins = {"BATTERY_SENSE": "D0", "SDA": "D4", "SCL": "D5"}
+    files: list[FileOut] = []
+    problems = firmware.layer_problems(new, files, existing, pins, ("driver", "mid"), stored)
+    assert not any("BATTERY_SENSE" in p for p in problems), problems
+    assert not any("uses battery_adc" in p for p in problems), problems
+    # Without the stored plan the same write is still refused, so a pin nobody owns is still caught.
+    assert any("BATTERY_SENSE" in p for p in firmware.layer_problems(new, files, existing, pins, ("driver", "mid"), None))
+    # And a module that doesn't exist on disk is still refused.
+    ghost = new + [ModulePlan(layer="driver", name="servo_bus", purpose="Servos", functions=["void Servo_Init(void)"])]
+    assert any("servo_bus" in p for p in firmware.layer_problems(ghost, files, existing, pins, ("driver", "mid"), stored))
+
+
+def test_a_department_waiting_on_an_approval_or_an_answer_is_paused_not_driven(tmp_path, monkeypatch):
+    """Mechanical spent 20 rounds on 2026-12-07 saying "still waiting" for Fusion approvals. Waiting departments now pause,
+    and Needs you says so, so a forgotten approval never stops work silently."""
+    from buildanything import gatereport, gates, headquarters as hq, shape
+
+    root = tmp_path / "projects"
+    led = Ledger(root / "duck")
+    app = Ledger(root / "_app")
+    monkeypatch.setattr(shape, "team", lambda state: ["Mechanical", "Software"])
+    monkeypatch.setattr(gatereport, "blockers", lambda gate, state, ledger: [("Mechanical", "Check the torso."), ("Software", "Run the tests.")])
+    monkeypatch.setattr(gates, "current_gate", lambda state: "G4")
+    monkeypatch.setattr(gates, "phase", lambda state, gate: "G4")
+    monkeypatch.setattr(hq, "MAX_DRIVES", 3)                             # conftest turns driving off; this test is about it
+    monkeypatch.setattr(hq, "_past_concept", lambda ledger, state: True)
+    assert hq.waiting_on(led, led.events(), "Mechanical") == []
+
+    asked = app.append(Actor.agent("mechanical"), "conn.write_requested", id="fusion-mcp", operation="run_script", params={}, why="check", project="duck", department="Mechanical")
+    app.append(Actor.agent("mechanical"), "conn.write_requested", id="fusion-mcp", operation="run_script", params={}, why="x", project="other", department="Mechanical")
+    assert hq.waiting_on(led, led.events(), "Mechanical") == ["your approval of run_script on fusion-mcp"]
+    assert hq.waiting_on(led, led.events(), "Software") == []          # another department, and another project's request, don't count
+    action = hq._drive(led, led.state(), set())
+    assert action and action.startswith("drive:G4:Software:")          # Software is driven; Mechanical waits
+    assert any(n["kind"] == "waiting" and n["text"].startswith("Mechanical is paused") for n in hq._needs(led))
+
+    app.append(Actor.human(), "conn.write_decided", request=asked["id"] if isinstance(asked, dict) else asked, approved=True, reason="ok")
+    assert hq.waiting_on(led, led.events(), "Mechanical") == []
+
+    led.append(Actor.system("t"), "request.raised", id="req_1", sender="Software", to="Electrical", question="Publish the IMU header", why="app needs it")
+    assert hq.waiting_on(led, led.events(), "Software") == ["an answer from Electrical"]
+    led.append(Actor.system("t"), "request.answered", id="req_1", answer="Done", outcome="DONE")
+    assert hq.waiting_on(led, led.events(), "Software") == []
+
+
+def test_either_firmware_department_can_add_or_remove_one_host_test(tmp_path):
+    """Registering one test used to mean resending the whole list, or asking the other department to; Software and Electrical
+    traded requests over it for rounds on 2026-12-07. Now one call adds, replaces or removes a single test."""
+    import json
+
+    from buildanything import headquarters as hq
+
+    led = Ledger(tmp_path / "duck")
+    board = tmp_path / "duck" / "firmware" / "xiao"
+    board.mkdir(parents=True)
+    (board / "platformio.ini").write_text("[env:device]\nplatform = espressif32\nboard = seeed_xiao_esp32s3\nframework = arduino\n")
+    (board / "host_tests.json").write_text(json.dumps({"include": ["src"], "tests": [{"name": "battery", "sources": ["src/battery.cpp"]}]}))
+    tools = {t.__name__: t for t in hq._host_test_tools(led, tmp_path / "duck", "Software")}
+    set_test = tools["set_host_test"]
+
+    assert set_test("xiao", json.dumps({"name": "imu_time", "sources": ["src/imu.cpp"], "defines": ["IMU_TEST"]}))["tests"] == 2
+    assert set_test("xiao", json.dumps({"name": "imu_time", "sources": ["src/imu.cpp", "src/imu_native.cpp"]}))["tests"] == 2   # replaced by name
+    data = json.loads((board / "host_tests.json").read_text())
+    assert [t["name"] for t in data["tests"]] == ["battery", "imu_time"] and data["include"] == ["src"]         # the rest is kept
+    assert data["tests"][1]["sources"] == ["src/imu.cpp", "src/imu_native.cpp"]
+    assert set_test("xiao", remove="battery")["tests"] == 1
+    assert "error" in set_test("xiao", remove="nope") and "error" in set_test("xiao", json.dumps({"name": "x"}))
+    assert "error" in set_test("other", json.dumps({"name": "x", "sources": ["a.cpp"]}))
+    logged = [e["data"] for e in led.events() if e["kind"] == "firmware.host_test_set"]
+    assert [(d["test"], d["removed"]) for d in logged] == [("imu_time", False), ("imu_time", False), ("battery", True)]
+    assert all(e["actor"]["name"] == "software" for e in led.events() if e["kind"] == "firmware.host_test_set")
+
+
+def test_the_writer_points_out_test_files_no_host_test_builds_yet(tmp_path):
+    import json
+
+    from buildanything import hosttests
+
+    board = tmp_path / "firmware" / "xiao"
+    (board / "src" / "driver").mkdir(parents=True)
+    for name in ("imu.cpp", "imu_native_test.cpp", "battery_test.cpp", "test_link.cpp", "contest.cpp"):
+        (board / "src" / "driver" / name).write_text("int x;\n")
+    (board / "host_tests.json").write_text(json.dumps({"tests": [{"name": "battery", "sources": ["src/driver/battery_test.cpp"]}]}))
+    written = ["src/driver/imu.cpp", "src/driver/imu_native_test.cpp", "src/driver/battery_test.cpp", "src/driver/test_link.cpp", "src/driver/contest.cpp"]
+    assert hosttests.unregistered(tmp_path, "xiao", written) == ["src/driver/imu_native_test.cpp", "src/driver/test_link.cpp"]
+    (board / "host_tests.json").unlink()                                 # no list yet: every test file is loose
+    assert hosttests.unregistered(tmp_path, "xiao", written) == ["src/driver/imu_native_test.cpp", "src/driver/battery_test.cpp", "src/driver/test_link.cpp"]
+
+
+def test_writers_and_leads_can_read_the_libraries_a_board_installed(tmp_path):
+    """Departments asked five times on 2026-12-07 to see the BNO08x headers; the writer had been guessing the API."""
+    from buildanything import firmware, headquarters as hq
+
+    board = tmp_path / "firmware" / "xiao"
+    lib = board / ".pio" / "libdeps" / "device" / "Adafruit BNO08x"
+    (lib / "src").mkdir(parents=True)
+    (lib / "src" / "Adafruit_BNO08x.h").write_text("class Adafruit_BNO08x { public: bool begin_I2C(uint8_t addr); };\n")
+    (lib / "src" / "sh2.c").write_text("int sh2_open(void) { return 0; }\n")
+    (lib / "README.md").write_text("BNO08x library\n")
+    (lib / "logo.png").write_bytes(b"\x89PNG")
+    (board / "platformio.ini").write_text("[env:device]\nplatform = espressif32\nboard = seeed_xiao_esp32s3\nframework = arduino\n")
+    read = firmware.library_reader(tmp_path, "xiao")
+
+    assert read()["libraries"] == {"Adafruit BNO08x": ["src/Adafruit_BNO08x.h"]}
+    assert read("adafruit bno08x")["files"] == ["src/Adafruit_BNO08x.h", "README.md", "src/sh2.c"]   # headers first, no binaries
+    assert "begin_I2C" in read("Adafruit BNO08x", "src/Adafruit_BNO08x.h")["text"]
+    assert "error" in read("Adafruit BNO08x", "logo.png") and "error" in read("Adafruit BNO08x", "../../../../platformio.ini")
+    assert "error" in read("NoSuchLib")
+    lead = hq._library_tool(tmp_path)
+    assert "begin_I2C" in lead("XIAO", "Adafruit BNO08x", "src/Adafruit_BNO08x.h")["text"]
+    assert "error" in lead("other")
+    empty = tmp_path / "firmware" / "bare"
+    empty.mkdir()
+    assert "None installed" in firmware.library_reader(tmp_path, "bare")()["libraries"]
+
+
+def test_a_stop_raised_inside_a_tool_ends_the_run_instead_of_reading_as_a_tool_crash():
+    import asyncio
+
+    import pytest
+
+    from buildanything import gateway
+
+    report = gateway._crash_reporter(None, "read_code")
+    assert "crashed with ValueError" in report(None, ValueError("bad"))
+    for stop in (gateway.LoopDetected("same failing call"), gateway.TurnLimitReached(), gateway.SpendLimitReached("cap")):
+        with pytest.raises(type(stop)):
+            report(None, stop)
+
+    async def looping() -> str:
+        raise gateway.LoopDetected("same failing call")
+
+    tool = gateway._sdk_tool(gateway.ToolDef(name="read_code", description="d", schema={"type": "object", "properties": {}}, function=lambda: looping()))
+    with pytest.raises(gateway.LoopDetected):
+        asyncio.run(tool.on_invoke_tool(None, "{}"))
+
+
+def test_a_stop_wrapped_by_the_sdk_or_a_nested_agent_is_still_a_stop():
+    import pytest
+
+    from buildanything import gateway
+
+    try:
+        try:
+            raise gateway.LoopDetected("inner agent looped on open_page")
+        except gateway.LoopDetected as inner:
+            raise RuntimeError("Error running tool open_page: inner agent looped") from inner
+    except RuntimeError as wrapped:
+        with pytest.raises(gateway.LoopDetected):
+            gateway._crash_reporter(None, "build_bench")(None, wrapped)
+        assert isinstance(gateway._stop_in(wrapped), gateway.LoopDetected)
+    assert gateway._stop_in(ValueError("plain")) is None
+
+
+def test_two_different_documents_of_one_kind_are_both_readable(tmp_path):
+    from buildanything.ledger import Actor, Ledger
+    from buildanything.page_memory import Library
+
+    led = Ledger(tmp_path)
+    who = Actor.human("owner")
+    comp = led.propose(who, "component", part_number="BNO085", role="IMU")
+    for name, url in (("Sensor-Hub-Transport-Protocol.pdf", "u/shtp"), ("SH-2-Reference-Manual.pdf", "u/sh2"), ("SH-2-Reference-Manual.pdf", "u/sh2")):
+        led.propose(who, "datasheet", component=comp, file=f"x-{len(name)}-{url[-3:]}.pdf", filename=name, doc="reference_manual", source_url=url)
+    names = sorted(Library(tmp_path, led.state()).parts)
+    assert names == ["BNO085 reference manual (SH 2 Reference Manual)", "BNO085 reference manual (Sensor Hub Transport Protocol)"]  # the re-upload replaced its older copy
+
+
+@pytest.mark.asyncio
+async def test_a_team_without_procurement_is_not_asked_for_prices_or_a_parts_budget(led):
+    from buildanything import shape
+
+    component(led, "MG996R")
+    shape.set_shape(led, ["Electrical", "Software"], None, "lean", HUMAN)
+    text = blockers(led)
+    assert "parts budget" not in text and "Find a price" not in text
+
+
+def test_a_document_is_found_by_its_chip_name(tmp_path):
+    from buildanything.ledger import Actor, Ledger
+    from buildanything.page_memory import Library
+
+    led = Ledger(tmp_path)
+    who = Actor.human("owner")
+    imu = led.propose(who, "component", part_number="Adafruit 4754 BNO085 9-DOF Breakout", role="IMU")
+    led.propose(who, "datasheet", component=imu, file="a.pdf", filename="a.pdf", doc="datasheet")
+    led.propose(who, "datasheet", component=imu, file="b.pdf", filename="SH-2.pdf", doc="reference_manual")
+    for n in ("Vishay CRCW0603 10K", "Vishay CRCW0603 47K"):
+        c = led.propose(who, "component", part_number=n, role="R")
+        led.propose(who, "datasheet", component=c, file=f"{n[-3:]}.pdf", filename=f"{n[-3:]}.pdf", doc="datasheet")
+    lib = Library(tmp_path, led.state())
+    assert lib.resolve("BNO085") == "Adafruit 4754 BNO085 9-DOF Breakout"  # the datasheet, not the manual
+    assert lib.resolve("CRCW0603") is None  # two parts share it: still ambiguous
+
+
+def test_a_low_preload_before_output_is_only_flagged_on_stm32(tmp_path, monkeypatch):
+    from buildanything import firmware
+
+    for platform, flagged in (("atmelavr", False), ("ststm32", True)):
+        base = tmp_path / platform / "firmware" / "board"
+        (base / "src").mkdir(parents=True)
+        (base / "platformio.ini").write_text(f"[env:board]\nplatform = {platform}\n")
+        (base / "src" / "main.cpp").write_text('#include "ba_pins.h"\nvoid setup() { digitalWrite(BA_PIN_LAMP, LOW); pinMode(BA_PIN_LAMP, OUTPUT); }\n')
+        monkeypatch.setattr(firmware, "pin_defines", lambda _s: {"LAMP": "D3"})
+        problems = firmware.pin_problems(tmp_path / platform, None)
+        assert any("before pinMode" in p for p in problems) is flagged, problems
+
+
+def test_a_round_cap_stops_model_calls_not_only_steps(tmp_path):
+    from types import SimpleNamespace
+
+    from buildanything import gateway
+    from buildanything.ledger import Ledger
+
+    led = Ledger(tmp_path)
+    state = SimpleNamespace(limit_usd=60.0, spent_usd=59.0)
+    assert gateway._limit(led, state) == 60.0
+    gateway.set_round_ceiling(tmp_path, 59.5)
+    try:
+        assert gateway._limit(led, state) == 59.5  # the round's cap is lower, so calls stop there
+    finally:
+        gateway.set_round_ceiling(tmp_path, None)
+    assert gateway._limit(led, state) == 60.0
+
+
+def test_any_department_can_read_tests_and_propose_a_result_that_waits(tmp_path):
+    from buildanything import headquarters as hq
+    from buildanything import traceability
+    from buildanything.ledger import Actor, Ledger
+
+    led = Ledger(tmp_path)
+    tid = led.propose(Actor.agent("controller"), "test", key="T4", covers=["R3"], title="Power-up stays off", owner="Electrical", procedure="Calculate.",
+                      pass_if="Stays off.", metric="", unit="", min=None, max=None, uses=[], stage="design", automatic="none")
+    led.append(Actor.human("owner"), "record.confirmed", id=tid)
+    list_tests, propose = hq._test_result_tools(led, "Electrical")
+    assert list_tests()[0]["key"] == "T4"
+    assert "id" in propose("T4", None, "passed", "Gate held at 0 V by the 100k pull-down.", [])
+    assert traceability.proposals(led)[tid][0]["by"] == "electrical"
+    assert not [e for e in led.events() if e["kind"] == "test.result"]  # nothing recorded until the person accepts
+
+
+@pytest.mark.asyncio
+async def test_the_test_planner_hears_why_a_test_was_rejected(led):
+    led.append(HUMAN, "record.confirmed", id=led.propose(Actor.agent("controller"), "requirement", key="R3", text="Off at power-up.", verification="Check"))
+    old = led.propose(Actor.agent("controller"), "test", key="T14", covers=["R3"], title="Model the optics", owner="Electrical", procedure="Model.", pass_if="Dark.",
+                      metric="", unit="", min=None, max=None, uses=[], stage="design", automatic="none")
+    led.append(HUMAN, "record.rejected", id=old, reason="Make it a static gate-margin check instead.")
+    seen = []
+
+    class Planner:
+        async def run(self, *, agent, values, **_):
+            seen.append(values["feedback"])
+            return tr.TestPlan(tests=[], cannot_test=["R3: later"])
+
+    await tr.plan_tests(led, Planner())
+    assert "Model the optics" in seen[0] and "static gate-margin check" in seen[0]
+
+
+@pytest.mark.asyncio
+async def test_a_spending_stop_mid_write_still_records_the_attempts(tmp_path, monkeypatch):
+    from buildanything import firmware
+    from buildanything.gateway import SpendLimitReached
+    from buildanything.ledger import Ledger
+
+    led = Ledger(tmp_path)
+
+    class Writer:
+        async def run(self, **_):
+            raise SpendLimitReached("This run stopped at the round's spending cap.")
+
+    for name in ("write_platformio", "write_pins"):
+        monkeypatch.setattr(firmware, name, lambda *a, **k: None)
+    monkeypatch.setattr(firmware.interfaces, "regenerate", lambda *a, **k: None)
+    monkeypatch.setattr(firmware.devicefacts, "write_header", lambda *a, **k: None)
+    with pytest.raises(SpendLimitReached):
+        await firmware.generate(led, Writer(), tmp_path, "board", "seeed_xiao_esp32s3", "Fix the driver.", scope="lower")
+    refused = [e["data"] for e in led.events() if e["kind"] == "firmware.refused"]
+    assert refused and refused[0]["stopped"].startswith("spending stop")

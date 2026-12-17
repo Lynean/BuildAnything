@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from .schema import BaseModel, Field
 
 from .ledger import Ledger
 
@@ -40,7 +40,7 @@ def clean_questions(questions: list[Question] | list[dict[str, Any]]) -> list[di
 
 
 class Report(BaseModel):
-    type: ReportType = Field(description="DONE: all of it finished. PARTIAL: some finished. BLOCKED: can't continue, and needs says on whom. ANSWER: a reply to a QUESTION. REQUEST: you need another department's work. CHANGE_REQUEST: you raised one. RISK: a safety or design concern. BUG: a tool or generated code is broken")
+    type: ReportType = Field(description="DONE: all of it finished. PARTIAL: some finished. BLOCKED: can't continue, and needs says on whom. ANSWER: a reply to a QUESTION. REQUEST: you need another department's work. CHANGE_REQUEST: you raised one. RISK: a safety or design concern. BUG: a tool or generated code is broken (re-run it before reporting it again). Not a BUG: a tool refusing your input (fix the input), your own script failing inside a connected program (fix and resend), a dialog someone must click (hand_to_person), or a decision someone must make (BLOCKED or raise_change_request)")
     done: list[str] = Field(description="What you actually finished, each as a short fact. Empty if nothing")
     not_checked: list[str] = Field(description="What you could not confirm")
     provisional: list[str] = Field(description="Values you chose without proof, so they can be revisited")

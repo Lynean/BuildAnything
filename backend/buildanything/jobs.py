@@ -112,6 +112,7 @@ async def slot(ledger: Ledger, department: str, title: str, work: set[str], item
     job = Job(id=f"job_{uuid.uuid4().hex[:10]}", department=department, title=title[:140], items=items or [], touches=set(work), clone=clone)
     board[job.id] = job
     token = None
+    reason = ""
     try:
         if wait:  # A question from another department mustn't wait, or two departments could wait on each other for ever.
             for other in earlier:
@@ -121,13 +122,18 @@ async def slot(ledger: Ledger, department: str, title: str, work: set[str], item
         token = CURRENT.set(job)
         ledger.append(SYSTEM, "job.started", id=job.id, department=department, title=job.title, items=job.items, clone=clone)
         yield job
+    except asyncio.CancelledError:
+        # Cancelled, usually because Mission Control was stopped or restarted: not the department's failure, and it says so.
+        job.outcome, reason = job.outcome or "STOPPED", "Stopped before it finished, usually because Mission Control was stopped or restarted. Headquarters gives the work out again."
+        raise
     except BaseException:
         job.outcome = job.outcome or "FAILED"
         raise
     finally:
         if token is not None:
             CURRENT.reset(token)
-            ledger.append(SYSTEM, "job.finished", id=job.id, department=department, title=job.title, outcome=job.outcome or "DONE", seconds=round(dt.datetime.now(dt.timezone.utc).timestamp() - job.started, 1))
+            extra = {"reason": reason} if job.outcome == "STOPPED" and reason else {}
+            ledger.append(SYSTEM, "job.finished", id=job.id, department=department, title=job.title, outcome=job.outcome or "DONE", seconds=round(dt.datetime.now(dt.timezone.utc).timestamp() - job.started, 1), **extra)
         job.done.set()
         board.pop(job.id, None)
 

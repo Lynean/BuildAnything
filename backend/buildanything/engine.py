@@ -78,6 +78,20 @@ class EngineError(ValueError):
     """Domain or input error surfaced cleanly to MCP, CLI, and HTTP callers."""
 
 
+def agent_params(params: dict[str, Any] | None) -> dict[str, Any]:
+    """Coding agents spell parameters several ways (requestId, request, request_id). Fills in the snake_case spelling and
+    the with/without "_id" twin when it's missing, so one wording mistake doesn't fail a call. Never overwrites a key."""
+    out = dict(params or {})
+    for key, value in list(out.items()):
+        snake = re.sub(r"(?<=[a-z0-9])([A-Z])", lambda m: "_" + m.group(1), key).lower()
+        out.setdefault(snake, value)
+        if isinstance(value, str):
+            twin = snake[:-3] if snake.endswith("_id") else f"{snake}_id"
+            if twin and twin != "_id":
+                out.setdefault(twin, value)
+    return out
+
+
 def _actor(name: str | None) -> Actor:
     return Actor.human(name.strip() if isinstance(name, str) and name.strip() else None)
 
@@ -367,7 +381,11 @@ class BuildAnythingEngine:
                 else:
                     summary = str(f)[:160]
                 items.append({"id": rec["id"], "type": rtype, "summary": summary, "verified": verified, "fields": f})
-        return {"projectId": project_id, "count": len(items), "records": items}
+        # Findings aren't confirmed but decided (decide_findings); list the undecided ones so their IDs are at hand.
+        findings = [{"id": x["id"], "severity": x["fields"].get("severity"), "safety": x["fields"].get("safety"), "kind": x["fields"].get("kind"),
+                     "text": x["fields"].get("text"), "related": x["fields"].get("related")}
+                    for x in state.of_type("finding", "proposed") if not x.get("decision") and x["fields"].get("text") != "No problems found."]
+        return {"projectId": project_id, "count": len(items), "records": items, "undecidedFindings": findings}
 
     def get_gate_report(self, project_id: str, gate: str | None = None) -> dict[str, Any]:
         led = self.ledger(project_id)
@@ -394,21 +412,29 @@ class BuildAnythingEngine:
         project_id: str,
         max_steps: int = hq.MAX_STEPS,
         immediate: bool = True,
+        max_usd: float | None = None,
     ) -> dict[str, Any]:
         led = self.ledger(project_id)
         before_count = len(led.events())
-        await hq.advance(
+        drive = await hq.advance(
             led,
             self.gateway(led),
             self.services,
             guard=lambda work: self._guarded(project_id, work),
             immediate=immediate,
             max_steps=max_steps,
+            wait_for_other=True,  # Mission Control may already be driving: wait for its run instead of starting a second one
+            who=f"CLI/MCP (pid {os.getpid()})",
+            max_usd=max_usd,
         )
         new_events = led.events()[before_count:]
         finished = [e["data"]["step"] for e in new_events if e["kind"] == "hq.finished"]
         failed = [{"step": e["data"]["step"], "message": e["data"].get("message", ""), "department": e["data"].get("department")} for e in new_events if e["kind"] == "hq.failed"]
         return {
+            "drove": drive.get("drove"),
+            "driver": drive.get("driver"),
+            "roundSpentUsd": drive.get("spentUsd"),
+            "stoppedAtCap": drive.get("stoppedAtCap", False),
             "stepsExecuted": len(finished),
             "finishedSteps": finished,
             "failedSteps": failed,
@@ -541,7 +567,7 @@ class BuildAnythingEngine:
 
         return {"confirmed": confirmed, "skipped": skipped, "confirmedCount": len(confirmed)}
 
-    def reject_records(self, project_id: str, ids: list[str], actor: str | None = None) -> dict[str, Any]:
+    def reject_records(self, project_id: str, ids: list[str], actor: str | None = None, reason: str = "") -> dict[str, Any]:
         led = self.ledger(project_id)
         state = led.state()
         who = _actor(actor)
@@ -561,7 +587,7 @@ class BuildAnythingEngine:
             if rec["type"] == "part_proposal":
                 hq.mark_part_proposal(led, rid, False, who)
             else:
-                led.append(who, "record.rejected", id=rid)
+                led.append(who, "record.rejected", id=rid, **({"reason": reason.strip()[:1500]} if reason.strip() else {}))
             rejected.append({"id": rid, "type": rec["type"]})
         return {"rejected": rejected, "skipped": skipped, "rejectedCount": len(rejected)}
 
@@ -735,6 +761,11 @@ class BuildAnythingEngine:
                 "releases": mechanical.releases(led),
                 "modelWaivers": designneeds.model_waivers(led),
             }
+        if action == "link_cad":  # a part modelled in an outside CAD tool (Fusion, SolidWorks, ...), with what was checked
+            from . import headquarters as hq
+
+            text = hq.link_cad_tool(led)(str(p.get("part_number", p.get("part", ""))), str(p.get("tool", "")), str(p.get("reference", "")), str(p.get("evidence", "")))
+            return {"ok": text.startswith("Recorded"), "message": text}
         if action == "add_part":
             rid = mechanical.add_part(
                 led,
@@ -1082,8 +1113,18 @@ class BuildAnythingEngine:
             if not device:
                 raise EngineError("device is required.")
             res = await asyncio.to_thread(bench.run, led.root, device)
-            ci.record(led, f"Bench:{device}", bench.fingerprint(led.root, device), *ci.bench_outcome(res))
+            ci.record(led, f"Bench:{device}", bench.fingerprint(led.root, device), *ci.bench_verdict(led, device, res))
             return {"device": device, "bench": res}
+        if action == "run_host_tests":
+            from . import hosttests
+
+            device = str(p.get("device", "")).strip()
+            try:
+                res = await asyncio.to_thread(hosttests.run, led.root, device, p.get("only") or "")
+            except hosttests.HostTestError as exc:
+                raise EngineError(str(exc)) from exc
+            hosttests.record(led, device, res)
+            return {"device": device, **res}
         if action == "simulation_runs":
             return {"runs": simruns.runs(led.root)}
         if action == "list_packets":
@@ -1118,13 +1159,14 @@ class BuildAnythingEngine:
                 "prices": designneeds.prices(state),
                 "orders": procurement.orders_view(state),
                 "notOnOrder": designneeds.not_on_order(state, parts),
+                "money": designneeds.money_view(led, state, parts),
             }
         if action == "set_budget":
             kind = str(p.get("kind", "cost")).strip()
-            limit = float(p["limit"])
-            if kind not in ("cost", "mass_g") or limit <= 0:
-                raise EngineError("kind must be 'cost' or 'mass_g' and limit > 0.")
-            extra = {"currency": str(p.get("currency", "USD")).upper()} if kind == "cost" else {}
+            limit = float(p.get("limit", p.get("usd", p.get("amount", 0))) or 0)
+            if kind not in ("cost", "mass_g", "owned_cost") or limit <= 0:
+                raise EngineError("kind must be 'cost' (still to buy), 'owned_cost' (already paid for owned parts) or 'mass_g', and limit > 0.")
+            extra = {"currency": str(p.get("currency", "USD")).upper()} if kind in ("cost", "owned_cost") else {}
             led.append(who, "budget.set", budget=kind, limit=limit, **extra)
             return {"ok": True, "budget": kind, "limit": limit, **extra}
         if action == "add_order":
@@ -1170,7 +1212,15 @@ class BuildAnythingEngine:
                 who,
             )
             return {"change": created}
-        cid = str(p.get("change_id", "")).strip()
+        cid = str(p.get("change_id") or p.get("id") or "").strip()  # like connections, either name works
+        if not cid:
+            raise EngineError("Give the change's change_id (or id), as changes list shows it.")
+        if action == "review":
+            if str(p.get("code") or "") != changes.reading_code(led, cid):
+                raise EngineError("The code doesn't match this change as it stands. Give the reviewer the change from changes list, and pass back the code they read there.")
+            found = {k: p[k] for k in ("recommendation", "summary", "risks", "missed", "conflicts_with") if k in p}
+            changes.file_review(led, cid, str(p.get("by") or ""), str(p.get("model") or ""), p.get("same_vendor"), found, Actor.agent("cobuilder"))
+            return {"ok": True, "changes": changes.view(led)}
         if action == "approve":
             changes.approve(led, cid, str(p.get("reason", "")), who)
             return {"ok": True, "changes": changes.view(led)}
@@ -1207,7 +1257,62 @@ class BuildAnythingEngine:
         if action == "clarify":
             traceability.clarify(led, str(p.get("key", "")), str(p.get("answer", "")), who)
             return traceability.view(led)
+        if action in ("rewrite_test", "keep_test"):  # an outdated test: retire it so a new one is planned, or say it still fits
+            (traceability.rewrite_test if action == "rewrite_test" else traceability.keep_test)(led, str(p.get("test_id", "")), who)
+            return traceability.view(led)
+        if action == "to_review":  # the exact text a reviewer reads, with a code for each test
+            return traceability.to_review(led, [str(k) for k in p.get("test_keys") or []])
+        if action == "review":
+            try:
+                traceability.review(led, str(p.get("test_key") or ""), str(p.get("by") or ""), str(p.get("model") or ""), p.get("same_vendor"),
+                                    str(p.get("verdict") or ""), str(p.get("notes") or ""), Actor.agent("cobuilder"), code=str(p.get("code") or ""))
+            except traceability.TraceError as exc:
+                raise EngineError(str(exc)) from exc
+            return traceability.view(led)
+        if action in ("blocked", "set_proof"):
+            from . import proof
+
+            try:
+                if action == "blocked":  # the test couldn't be carried out: neither a pass nor a failure
+                    traceability.block(led, str(p.get("test_key") or ""), str(p.get("reason") or ""), Actor.agent("cobuilder"))
+                else:
+                    proof.require(led, str(p.get("key") or ""), p.get("proof_needed"), Actor.agent("cobuilder"))
+            except (traceability.TraceError, proof.ProofError) as exc:
+                raise EngineError(str(exc)) from exc
+            return traceability.view(led)
+        if action == "propose_result":
+            from . import autoconfirm
+
+            raw = p.get("value")
+            value = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else None
+            try:
+                prop = traceability.propose_result(led, str(p.get("test_key") or p.get("key") or ""), value, str(p.get("outcome", "")), str(p.get("evidence", "")),
+                                                   list(p.get("files") or []), Actor.agent("cobuilder"), evidence_events=list(p.get("evidence_events") or []), facts_used=p.get("facts"), harmless=str(p.get("harmless") or ""))
+            except traceability.TraceError as exc:
+                raise EngineError(str(exc)) from exc
+            auto = autoconfirm.result_sweep(led)
+            mine = next((a for a in auto if a["proposal"] == prop), None)
+            return {"proposal": prop, "recorded": bool(mine), "outcome": mine["outcome"] if mine else None,
+                    "why": mine["why"] if mine else "Waits for the person: auto-recording needs the advisory/rapid profile, a design-stage test, and cited tool-output events (ci.result, cobuilder.test_result, conn.write_result) that show the result."}
         raise EngineError(f"Unknown tests action: {action!r}")
+
+    # ---- Outside facts ----
+
+    def facts_action(self, project_id: str, action: str, params: dict[str, Any] | None = None, actor: str | None = None) -> dict[str, Any]:
+        from . import facts
+
+        led = self.ledger(project_id)
+        p = params or {}
+        try:
+            if action == "list":
+                return facts.listing(led)
+            if action == "find":
+                return facts.find(led, str(p.get("source") or ""), p.get("words"))
+            if action == "add":
+                return facts.add(led, p, Actor.agent("cobuilder"))
+        except facts.FactError as exc:
+            raise EngineError(str(exc)) from exc
+        raise EngineError(f"Unknown facts action: {action!r}")
 
     # ---- Files ----
 
@@ -1241,6 +1346,116 @@ class BuildAnythingEngine:
             "truncated": start + len(chunk) < len(raw),
             "content": chunk,
         }
+
+    # ---- Inbox: everything waiting for a person, one id each ----
+
+    def _inbox(self, project_id: str) -> dict[str, Any]:
+        led = self.ledger(project_id)
+        state = led.state()
+        items: list[dict[str, Any]] = []
+        pending = self.list_pending_records(project_id)
+        for r in pending["records"]:
+            items.append({"id": r["id"], "kind": "record", "type": r["type"], "summary": r["summary"], "verified": r["verified"],
+                          "decisions": ["approve", "reject"]})
+        for f in pending["undecidedFindings"]:
+            items.append({"id": f["id"], "kind": "finding", "type": f.get("kind"), "summary": f.get("text"), "severity": f.get("severity"),
+                          "decisions": ["fix", "accept", "later", "dismiss"]})
+        for q in self.status_snapshot(project_id).get("openQuestions", []):
+            items.append({"id": q["id"], "kind": "question", "type": q.get("from"), "summary": q.get("question"), "decisions": ["answer"]})
+        for w in self.cloud_store.requests():
+            if w.get("status") == "waiting" and w.get("project") == project_id:
+                items.append({"id": w["request"], "kind": "write", "type": w.get("operation"), "summary": f"{w.get('id')}.{w.get('operation')}: {w.get('why', '')}"[:300],
+                              "department": w.get("department"), "at": w.get("at"), "decisions": ["approve", "reject"]})
+        for ask in reception.asks(self.app_ledger, project_id):
+            if ask.get("project") == project_id:
+                items.append({"id": ask["id"], "kind": "tool_ask", "type": ask.get("department"), "summary": f"{ask.get('capability', '')}: {ask.get('why', '')}"[:300],
+                              "at": ask.get("at"), "decisions": ["close"]})
+        from . import changes as changes_mod
+
+        for c in changes_mod.view(led):
+            if c.get("status") == "open":
+                review = c.get("review") or {}
+                head = f"Change {c.get('number')}: {c.get('title', '')}. " + ("" if review else "(Waiting for Headquarters' independent review before you can decide.) ")
+                items.append({"id": c["id"], "kind": "change", "type": c.get("kind"), "summary": (head + str(c.get("why", "")))[:300],
+                              "details": c.get("details"), "recommendation": review.get("recommendation"), "decisions": ["approve", "reject"] if review else []})
+        for name, e in state.packets.items():
+            for consumer in e["packet"]["consumers"]:
+                if consumer not in e["acks"]:
+                    items.append({"id": f"ack:{name}:{consumer}", "kind": "ack", "type": name,
+                                  "summary": f"{consumer} accepts message {name} v{e['major']}.{e['minor']}", "decisions": ["approve"]})
+        counts: dict[str, int] = {}
+        for it in items:
+            counts[it["kind"]] = counts.get(it["kind"], 0) + 1
+        from . import autoconfirm
+
+        return {"projectId": project_id, "count": len(items), "counts": counts, "items": items,
+                "autoConfirmed": autoconfirm.recent(led),
+                "autoConfirmNote": "Confirmed automatically because a deterministic check verified them; decide 'undo' on any id to reject it."}
+
+    async def inbox_action(self, project_id: str, action: str = "list", params: dict[str, Any] | None = None, actor: str | None = None) -> dict[str, Any]:
+        """One place for everything waiting on a person. list -> items with id, kind and allowed decisions.
+        decide -> {"decisions": [{"id": ..., "decision": approve|reject|accept|dismiss|answer|close, "answer"/"reason": ...}]}
+        (or a single {"id", "decision"}). Each item is routed to the call that owns it, so nothing needs a separate tool."""
+        p = params or {}
+        if action == "list":
+            out = self._inbox(project_id)
+            kinds = p.get("kinds")
+            if kinds:
+                out["items"] = [i for i in out["items"] if i["kind"] in kinds]
+            return out
+        if action != "decide":
+            raise EngineError("inbox actions: list, decide.")
+        decisions = p.get("decisions") or ([{k: v for k, v in p.items()}] if p.get("id") else [])
+        if not decisions:
+            raise EngineError('Give decisions: [{"id": ..., "decision": ...}].')
+        snapshot = self._inbox(project_id)
+        by_id = {i["id"]: i for i in snapshot["items"]}
+        for auto in snapshot["autoConfirmed"]:
+            by_id.setdefault(auto["id"], {"id": auto["id"], "kind": "auto_confirmed", "decisions": ["undo"]})
+        results: list[dict[str, Any]] = []
+        for d in decisions:
+            item_id, choice = str(d.get("id", "")), str(d.get("decision", "")).lower()
+            item = by_id.get(item_id)
+            if not item:
+                results.append({"id": item_id, "ok": False, "error": "Not waiting in this project's inbox (already decided, or a wrong id)."})
+                continue
+            if choice not in item["decisions"]:
+                results.append({"id": item_id, "ok": False, "error": f"{item['kind']} takes: {', '.join(item['decisions'])}."})
+                continue
+            reason = str(d.get("reason") or d.get("answer") or "").strip()
+            try:
+                kind = item["kind"]
+                if kind == "record":
+                    if choice == "approve":
+                        self.confirm_records(project_id, ids=[item_id], only_verified=False, actor=actor)
+                    else:
+                        self.reject_records(project_id, [item_id], actor=actor, reason=reason)
+                elif kind == "finding":
+                    self.decide_findings(project_id, [{"id": item_id, "decision": choice, "reason": reason or "Decided from the inbox."}], actor=actor)
+                elif kind == "question":
+                    if not reason:
+                        raise EngineError("Give the answer.")
+                    self.answer_questions(project_id, [{"request_id": item_id, "answer": reason}], actor=actor)
+                elif kind == "write":
+                    await self.connections_action(project_id, "approve_write" if choice == "approve" else "reject_write", {"request_id": item_id, "reason": reason}, actor=actor)
+                elif kind == "auto_confirmed":
+                    self.ledger(project_id).append(_actor(actor), "record.rejected", id=item_id, reason=reason or "Undone from the inbox.")
+                elif kind == "tool_ask":
+                    self.close_asks(project_id, [item_id], reason=reason or "Closed from the inbox.", actor=actor)
+                elif kind == "change":
+                    from . import changes as changes_mod
+
+                    (changes_mod.approve if choice == "approve" else changes_mod.reject)(self.ledger(project_id), item_id, reason or f"Decided from the inbox ({choice}).", _actor(actor))
+                elif kind == "ack":
+                    from . import interfaces as itf
+
+                    _ack, name, consumer = item_id.split(":", 2)
+                    itf.acknowledge(self.ledger(project_id), name, consumer, _actor(actor))
+                results.append({"id": item_id, "ok": True, "decision": choice})
+            except Exception as exc:  # noqa: BLE001 - one item's problem doesn't stop the rest
+                results.append({"id": item_id, "ok": False, "error": str(getattr(exc, "detail", "") or exc)})
+        left = self._inbox(project_id)
+        return {"results": results, "ok": sum(r["ok"] for r in results), "failed": sum(not r["ok"] for r in results), "left": left["count"], "counts": left["counts"]}
 
     # ---- Control & App-Level ----
 
@@ -1571,6 +1786,7 @@ class BuildAnythingEngine:
                     "policy": wf.project_policy(led, self.app_ledger),
                     "directives": wf.directives(led),
                     "activity": wf.recent_activity(led, self.app_ledger, limit=int(p.get("limit", 60))),
+                    "agentCalls": wf.agent_calls(led, limit=int(p.get("limit", 60))),
                 }
             if action == "set_policy":
                 return {"policy": wf.set_project_policy(led, self.app_ledger, p, _actor(actor))}
@@ -1646,6 +1862,8 @@ class BuildAnythingEngine:
                     actor=who,
                     commit=bool(p.get("commit", False)),
                 )
+            if action == "plan":
+                return cobuilder.file_plan(led, requirements=list(p.get("requirements") or []), tests=list(p.get("tests") or []), tasks=list(p.get("tasks") or []), actor=who)
             if action == "verify":
                 cmd = p.get("command")
                 if isinstance(cmd, str):
@@ -1658,6 +1876,12 @@ class BuildAnythingEngine:
                     title=str(p.get("title", "Deterministic Verification")),
                     department=str(p.get("department", "Software")),
                     timeout_s=int(p.get("timeout_s", 120)),
+                    files=list(p.get("files") or []),
+                    test_key=str(p.get("test_key") or ""),
+                    conditions=str(p.get("conditions") or ""),
+                    limits=str(p.get("limits") or ""),
+                    mistakes=list(p.get("mistakes") or ([p["mistake"]] if p.get("mistake") else [])),
+                    fails_with=str(p.get("fails_with") or ""),
                     actor=who,
                 )
         except cobuilder.CobuilderError as exc:

@@ -13,13 +13,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import httpx
-from pydantic import BaseModel, Field
-from pyflakes import api as flakes, messages
+from .schema import BaseModel, Field
+from .extras import later
 
 from . import connectors as conn, debugging, firmware as fw, interfaces as itf
 from .gateway import Gateway
 from .ledger import Actor, Ledger, LedgerError, ProjectState
+
+httpx = later("httpx")
+flakes = later("pyflakes.api")
+messages = later("pyflakes.messages")
 
 LICENCE_REVIEW = re.compile(r"gpl|agpl|sspl|commons clause|unknown|none|noassertion|other", re.I)
 
@@ -280,6 +283,16 @@ def build(root: Path, device: str, declared: list[str] | None = None) -> dict[st
     return {"ok": not errors, "ran": True, "errors": errors, "warnings": warnings, "detail": detail, "fingerprint": debugging.fingerprint("\n".join(errors)) if errors else None}
 
 
+def ensure_pip(env: Path, python: Path) -> None:
+    """Older project environments were made by `uv venv` without pip, so agents running `python -m pip` got
+    "No module named pip". Add pip once when it is missing; installs themselves keep using uv when it is there."""
+    if not python.exists() or any(env.glob("Lib/site-packages/pip")) or any(env.glob("lib/python*/site-packages/pip")):
+        return
+    uv = shutil.which("uv")
+    add = [uv, "pip", "install", "--python", str(python), "pip"] if uv else [str(python), "-m", "ensurepip", "--upgrade"]
+    subprocess.run(add, capture_output=True, text=True, timeout=300, check=False)
+
+
 def device_python(root: Path, device: str, install: bool = False) -> tuple[str, str]:
     """The Python this program runs in: the project's own environment (projects/<id>/.venv, the same one Internal Service
     looks after), with this program's requirements.txt installed. Installing happens only when a person allowed the tests
@@ -296,12 +309,15 @@ def device_python(root: Path, device: str, install: bool = False) -> tuple[str, 
     want = hashlib.sha256(requirements.read_bytes()).hexdigest() if requirements.exists() else "none"
     stamp = env / f".requirements-{device}"
     if python.exists() and stamp.exists() and stamp.read_text(encoding="utf-8") == want:
+        ensure_pip(env, python)
         return str(python), ""
     uv = shutil.which("uv")
     try:
         if not python.exists():
-            make = [uv, "venv", str(env), "--python", f"{sys.version_info.major}.{sys.version_info.minor}"] if uv else [sys.executable, "-m", "venv", str(env)]
+            # --seed puts pip in the environment, so an agent's own `python -m pip ...` works too, not only the app's uv installs.
+            make = [uv, "venv", "--seed", str(env), "--python", f"{sys.version_info.major}.{sys.version_info.minor}"] if uv else [sys.executable, "-m", "venv", str(env)]
             subprocess.run(make, capture_output=True, text=True, timeout=300, check=True)
+        ensure_pip(env, python)
         if requirements.exists():
             add = [uv, "pip", "install", "--python", str(python), "-r", str(requirements)] if uv else [str(python), "-m", "pip", "install", "-r", str(requirements)]
             subprocess.run(add, capture_output=True, text=True, timeout=900, check=True, cwd=base)
@@ -696,7 +712,18 @@ async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, go
     held_back: list[str] = []
     history: list[Any] = []
     use_history = isinstance(gateway, Gateway) and hasattr(gateway, "run_with_history")
-    for attempt in range(3):
+    from .effort import Effort
+
+    work = Effort(ledger, "software")
+    refused: list[list[str]] = []  # what each retry was sent back for, so the same refusal twice stops it
+    for attempt in range(work.max_tries):
+        if attempt:
+            refused.append([feedback])
+            if work.stop_reason(refused):
+                break  # keeps going while attempts change what's wrong and the task stays under its cost cap
+        tier = work.tier("software")  # Fast first; Standard once a check has refused an attempt
+        picked = {"tier": tier} if tier else {}
+        work.tries += 1
         attempts += 1
         if use_history and attempt > 0 and history:
             output, history = await gateway.run_with_history(
@@ -705,6 +732,7 @@ async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, go
                 output_type=SoftwareOut,
                 tools=read_tools,
                 request_limit=12,
+                **picked,
             )
         elif use_history:
             output, history = await gateway.run_with_history(
@@ -712,11 +740,13 @@ async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, go
                 output_type=SoftwareOut,
                 tools=read_tools,
                 request_limit=12,
+                **picked,
                 values={"device": device, "goal": goal, "packets": itf.summary_for_agents(state), "current_code": fw.outline_code(root, device, goal), "components": sorted(fw.component_names(state)), "cad_model": cad_brief(root), "feedback": feedback},
             )
         else:
             output = await gateway.run(
                 agent="software", output_type=SoftwareOut, tools=read_tools, request_limit=12,
+                **picked,
                 values={"device": device, "goal": goal, "packets": itf.summary_for_agents(state), "current_code": fw.outline_code(root, device, goal), "components": sorted(fw.component_names(state)), "cad_model": cad_brief(root), "feedback": feedback},
             )
         merged, kept_problems = await asyncio.to_thread(fw.merge_unchanged, root, device, fw.normalize_paths(device, output.files))
@@ -725,7 +755,7 @@ async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, go
         names = fw.component_names(ledger.state())
         last = kept_problems + edit_problems + await asyncio.to_thread(lambda: path_problems(output.files) + fw.documentation_problems_host(output.files) + syntax_problems(output.files) + fw.component_problems(output.files, names))
         if not output.files and not output.edits and not last:
-            if output.not_done.strip() and attempt < 2:
+            if output.not_done.strip() and not work.last_attempt():
                 feedback = ("You returned no files and no edits, but you say this isn't done: " + output.not_done.strip()[:600]
                             + "\nMake those changes now, with edits for existing files and files for new ones. Only if something outside the code stops you, say exactly what in not_done.")
                 continue
@@ -748,7 +778,7 @@ async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, go
         for path, text in edited.items():
             (root / "firmware" / device / path).write_text(text, encoding="utf-8", newline="\n")
         starting = await asyncio.to_thread(import_check, root, device)
-        if starting and attempt < 2:
+        if starting and not work.last_attempt():
             feedback = "The files were written, but the program can't even be imported. Fix this with edits:\n" + "\n".join(starting)
             continue
         if starting:
@@ -760,21 +790,21 @@ async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, go
             feedback = "It runs, but it isn't complete. Return the corrected files.\n" + "\n".join(gaps)
             continue
         loose = unconnected(root, device, [f.path for f in output.files])
-        if loose and not asked_to_connect and attempt < 2:
+        if loose and not asked_to_connect and not work.last_attempt():
             asked_to_connect = True
             feedback = "These files were written, but the program people start doesn't use them yet. Edit the running program so it does (mark the blocks you keep as unchanged):\n" + "\n".join(loose)
             continue
         if output.build_command and output.build_command != build_command(ledger, device):
             ledger.append(Actor.system("software"), "software.build_command", device=device, command=output.build_command)
         declared = build_command(ledger, device)
-        if declared and autotest_allowed(ledger, device) and not built and attempt < 2:
+        if declared and autotest_allowed(ledger, device) and not built and not work.last_attempt():
             built = True
             ran = await asyncio.to_thread(run_command, ledger, root, device, declared, Actor.system("software"))
             build_summary = "passed" if ran.get("ok") else ran.get("output", "")[-300:]
             if not ran.get("ok") and not ran.get("missing_program"):
                 feedback = f"The build command {' '.join(declared)} failed after this write. Fix the code (or the build files) with edits:\n" + ran.get("output", "")[-3000:]
                 continue
-        if autotest_allowed(ledger, device) and not tested and attempt < 2 and list((root / "firmware" / device).glob("*.py")):
+        if autotest_allowed(ledger, device) and not tested and not work.last_attempt() and list((root / "firmware" / device).glob("*.py")):
             tested = True
             run = await asyncio.to_thread(run_tests, ledger, root, device, True, Actor.system("software"), 120, test_filter)
             test_summary = run["summary"]
@@ -808,4 +838,4 @@ async def generate(ledger: Ledger, gateway: Gateway, root: Path, device: str, go
         result = await asyncio.to_thread(build, root, device)
         return {"written": sorted(saved_paths), "held_back": held_back or last, "build": result, "attempts": attempts, "pagesOpened": 0, "findingsSaved": 0, "licenceReview": [],
                 "detail": "The blocks that passed are saved. The ones in held_back weren't saved: write them again with those problems fixed, marking the saved blocks unchanged."}
-    return {"written": [], "build": {"ok": False, "ran": True, "errors": last, "detail": "The agent could not produce a passing result."}, "attempts": attempts, "pagesOpened": 0, "findingsSaved": 0, "licenceReview": []}
+    return {"written": [], "build": {"ok": False, "ran": True, "errors": last, "detail": f"The agent could not produce a passing result, and stopped: {work.stop_reason(refused) or f'{work.tries} attempts'}."}, "attempts": attempts, "pagesOpened": 0, "findingsSaved": 0, "licenceReview": []}

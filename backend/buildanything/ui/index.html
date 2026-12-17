@@ -74,6 +74,10 @@
           <button class="nav-item" data-tab="files">
             <span class="nav-idx">06</span> Deliverables &amp; Visuals
           </button>
+          <button class="nav-item" data-tab="tests">
+            <span class="nav-idx">07</span> Tests &amp; Laptop Bench
+            <span class="nav-count" id="cntTestsOpen">0</span>
+          </button>
         </nav>
 
         <div class="sidebar-card">
@@ -374,14 +378,13 @@
           <div class="section-header">
             <div>
               <h1>Live Activity Stream &amp; Telemetry</h1>
-              <p class="muted">Real-time view of every AI agent run, connector handshake, gate transition, and human override recorded in the hash-chained ledger.</p>
+              <p class="muted">Agent calls only, newest first. Click a row for its task, report and AI calls. A call that fails or repeats the same way back to back shows once, with a count.</p>
             </div>
             <div class="btn-row">
-              <button class="btn btn-ghost filter-btn active" data-filter="all">All</button>
-              <button class="btn btn-ghost filter-btn" data-filter="cobuilder">Co-Builder</button>
-              <button class="btn btn-ghost filter-btn" data-filter="agents">Agents &amp; Spend</button>
-              <button class="btn btn-ghost filter-btn" data-filter="connectors">Connectors &amp; Bridges</button>
-              <button class="btn btn-ghost filter-btn" data-filter="workflow">Workflow &amp; Gates</button>
+              <button class="btn btn-ghost filter-btn active" data-filter="all">All calls</button>
+              <button class="btn btn-ghost filter-btn" data-filter="jobs">Department runs</button>
+              <button class="btn btn-ghost filter-btn" data-filter="problems">Failed or partial</button>
+              <button class="btn btn-ghost filter-btn" data-filter="calls">Other agents</button>
             </div>
           </div>
 
@@ -406,6 +409,15 @@
             </div>
           </div>
 
+          <div class="card">
+            <div class="card-head">
+              <h2>Your Actions</h2>
+              <span class="badge badge-amber" id="inboxCount">0</span>
+            </div>
+            <p class="muted small">Decisions only you can make: blockers, change requests to outside tools, permission to run code, tests to approve, and tool requests.</p>
+            <div id="inboxList" class="stack"></div>
+          </div>
+
           <div class="grid-2">
             <div class="card">
               <div class="card-head">
@@ -422,6 +434,35 @@
               </div>
               <div id="openQuestionsList" class="stack"></div>
             </div>
+          </div>
+        </section>
+
+        <!-- TAB 7: TESTS & LAPTOP BENCH -->
+        <section id="tab-tests" class="tab-panel">
+          <div class="section-header">
+            <div>
+              <h1>Tests &amp; Laptop Bench</h1>
+              <p class="muted">Every requirement, the tests that prove it, results waiting for you, and the laptop bench that runs the firmware against fake parts.</p>
+            </div>
+            <div class="btn-row">
+              <a id="btnTestsCsv" class="btn btn-ghost" href="#" target="_blank">Download CSV</a>
+              <button id="btnRefreshTests" class="btn btn-secondary">Refresh</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Requirements</h2><span class="badge badge-muted" id="testsSummary"></span></div>
+            <div id="reqList" class="stack"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Tests</h2>
+              <select id="testsFilter" class="select-input input-sm"><option value="open">Still to do</option><option value="all">All</option></select>
+            </div>
+            <div id="testList" class="stack"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Laptop Bench</h2><span class="badge badge-muted" id="benchCompiler"></span></div>
+            <p class="muted small">The firmware is compiled on this laptop and run against fake parts. Check what each fake assumes and what the scenarios saw, then choose Use these results. A wrong fake: rebuild the bench.</p>
+            <div id="benchList" class="stack"></div>
           </div>
         </section>
 
@@ -497,11 +538,6 @@
         </div>
 
         <div class="mentor-footer">
-          <div class="mentor-quick-row">
-            <button class="quick-q" data-q="Summarize the architecture and why we chose these components">Architecture?</button>
-            <button class="quick-q" data-q="What are the biggest engineering risks or assumptions right now?">Top risks?</button>
-            <button class="quick-q" data-q="Walk me through the latest verification and test results">Test summary?</button>
-          </div>
           <form id="mentorGeneralForm" class="mentor-ask-form">
             <input id="mentorGeneralInput" class="input" placeholder="Ask Mentor why anything was built..." />
             <button type="submit" class="btn btn-purple btn-sm" id="btnMentorGeneralAsk">Ask</button>

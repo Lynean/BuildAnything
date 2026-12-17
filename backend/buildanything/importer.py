@@ -8,7 +8,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from .schema import BaseModel, Field
 
 from .citations import normalize
 from .gateway import Gateway

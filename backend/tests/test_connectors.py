@@ -158,7 +158,7 @@ def test_rescan_updates_rather_than_duplicates(registry):
 
 
 def test_detect_cli_reports_absent_tool(monkeypatch):
-    monkeypatch.setattr(conn.shutil, "which", lambda name: None)
+    monkeypatch.setattr(conn.shutil, "which", lambda name, path=None: None)
     assert conn.detect_cli("kicad-cli")["found"] is False
 
 
@@ -384,7 +384,7 @@ def test_platformio_is_found_in_its_usual_folder_when_not_on_path(tmp_path, monk
     target = tmp_path / ".platformio" / "penv" / "Scripts" / "pio.exe"
     target.parent.mkdir(parents=True)
     target.write_text("")
-    monkeypatch.setattr(conn.shutil, "which", lambda name: None)
+    monkeypatch.setattr(conn.shutil, "which", lambda name, path=None: None)
     monkeypatch.setattr(conn.Path, "home", lambda: tmp_path)
     monkeypatch.setitem(conn.CLI_TOOLS, "pio", {**conn.CLI_TOOLS["pio"], "version": None})
     assert conn.detect_cli("pio")["path"] == str(target)

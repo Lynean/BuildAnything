@@ -12,7 +12,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from .schema import BaseModel, Field
 
 from . import bench, devicefacts, documents, firmware, page_memory
 from . import datasheets as ds
@@ -56,6 +56,9 @@ def _member_pin(member: dict[str, Any]) -> str:
     return str(member["pin"]).strip()
 
 
+_LINK_BRIDGE = re.compile(r"usb|st-?link|vcp|ch340|cp210|ftdi|ft232|debug|programmer", re.I)
+
+
 def parts_for(state: ProjectState, root: Path, device: str) -> list[dict[str, Any]]:
     """Each part wired to the device's signal pins, with how it connects. A board's own buttons and LEDs count as a part."""
     defines = firmware.pin_defines(state)
@@ -65,8 +68,8 @@ def parts_for(state: ProjectState, root: Path, device: str) -> list[dict[str, An
     nets = {n["fields"]["name"]: n for n in state.of_type("net") if n["status"] != "rejected"}
     out: dict[str, dict[str, Any]] = {}
     for name, value in defines.items():
-        if name not in used or firmware.BUILT_IN_LINK.search(name):
-            continue  # The bench plays the laptop end of the board's own serial link itself.
+        if name not in used:
+            continue
         net = next((n for n in nets.values() if re.sub(r"[^A-Z0-9]+", "_", n["fields"]["name"].upper()).strip("_") == name), None)
         if not net:
             continue
@@ -74,6 +77,9 @@ def parts_for(state: ProjectState, root: Path, device: str) -> list[dict[str, An
         mcu = next((m for m in members if _member_pin(m).upper() == value.upper() or _member_pin(m).upper().endswith(value.upper())), None)
         if not mcu:
             continue
+        others = [components[m["component"]]["fields"].get("part_number", "") for m in members if m is not mcu and m["component"] in components and m["component"] != mcu["component"]]
+        if firmware.BUILT_IN_LINK.search(name) and all(_LINK_BRIDGE.search(p) for p in others):
+            continue  # The board's own serial link: the bench plays the laptop end itself. A UART to a real part is faked like any part.
         for m in members:
             if m is mcu or m["component"] not in components:
                 continue
@@ -140,11 +146,14 @@ def _rule_problems(code: str, connections: list[dict[str, Any]]) -> list[str]:
     return problems
 
 
-async def write_fake(ledger: Ledger, gateway: Gateway, root: Path, device: str, part: dict[str, Any]) -> dict[str, Any]:
+async def write_fake(ledger: Ledger, gateway: Gateway, root: Path, device: str, part: dict[str, Any], correction: str = "") -> dict[str, Any]:
     state = ledger.state()
     comp = part["component"]
     folder = bench.bench_dir(root, device) / "fakes"
     folder.mkdir(parents=True, exist_ok=True)
+    if correction:  # every earlier correction of this part's fake still holds: a rewrite that drops one regresses
+        earlier = [e["data"]["corrected"] for e in ledger.events() if e["kind"] == "bench.fake_written" and e["data"].get("component") == comp["id"] and e["data"].get("corrected")]
+        correction = " ".join([correction] + [f"Still true from an earlier correction: {c}" for c in dict.fromkeys(earlier) if c != correction])
     describe = f"{comp['fields']['part_number']}: {comp['fields'].get('role', '')}"
     if part["built_in"]:
         describe += ". Fake only the parts built onto this board that the connections use, such as a user button or LED; the microcontroller itself is the firmware's."
@@ -155,12 +164,15 @@ async def write_fake(ledger: Ledger, gateway: Gateway, root: Path, device: str, 
         "limits": _limits(state, comp["id"]),
         "pages": pages_for(root, state, comp["id"]),
         "bench_api": (bench.RUNTIME / "bench.h").read_text(encoding="utf-8"),
-        "feedback": "",
+        "feedback": f"Your previous fake for this part behaved unlike the real part. A reviewer says: {correction} Write it again from the documents so it behaves as the real part does." if correction else "",
     }
+    old = [f for f in fakes(root, device) if f["component"] == comp["id"]]
     write_parts_header(root, state, device)
-    search = page_memory.PageSession(ledger, root, max_pages=10).tools()[:2]  # search and open only: the bench writes no findings
+    # search and open only: the bench writes no findings. 18 pages: a part with a real protocol (a sensor hub, a bus servo)
+    # needs its datasheet and pages from its protocol manuals, and a retry after a compile error shares the same pages
+    search = page_memory.PageSession(ledger, root, max_pages=18).tools()[:2]
     for attempt in range(3):
-        out: FakeOut = await gateway.run(agent="bench_fake", output_type=FakeOut, values=values, tools=search, request_limit=16)
+        out: FakeOut = await gateway.run(agent="bench_fake", output_type=FakeOut, values=values, tools=search, request_limit=24)
         name = re.sub(r"[^a-z0-9_]+", "_", out.name.lower()).strip("_")[:40] or f"part_{comp['id'][-6:]}"
         header = folder / f"{name}.h"
         problems = _rule_problems(out.code, part["connections"])
@@ -170,7 +182,11 @@ async def write_fake(ledger: Ledger, gateway: Gateway, root: Path, device: str, 
         if not problems:
             meta = {"component": comp["id"], "part_number": comp["fields"]["part_number"], "instance": out.instance, "observe": out.observe, "rules": out.rules, "gaps": out.gaps}
             header.with_suffix(".json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
-            ledger.append(SYSTEM, "bench.fake_written", device=device, component=comp["id"], file=header.name, rules=len(out.rules), gaps=out.gaps[:6])
+            for stale in old:  # a rewrite under a new name replaces the old fake only once the new one is good
+                if stale["file"] != header.name:
+                    (folder / stale["file"]).unlink(missing_ok=True)
+                    (folder / stale["file"]).with_suffix(".json").unlink(missing_ok=True)
+            ledger.append(SYSTEM, "bench.fake_written", device=device, component=comp["id"], file=header.name, rules=len(out.rules), gaps=out.gaps[:6], **({"corrected": correction[:300]} if correction else {}))
             return {"file": header.name, **meta}
         header.unlink(missing_ok=True)
         values["feedback"] = "\n".join(problems)
@@ -214,6 +230,7 @@ async def write_scenarios(ledger: Ledger, gateway: Gateway, root: Path, device: 
         "feedback": "",
     }
     target = bench.bench_dir(root, device) / "scenarios.cpp"
+    previous = target.read_text(encoding="utf-8") if target.exists() else None
     for attempt in range(3):
         out: ScenariosOut = await gateway.run(agent="bench_tests", output_type=ScenariosOut, values=values, request_limit=2)
         problems = [f"Don't include {h}: scenarios use fakes.h, bench.h, ba_packets.h, ba_pins.h and standard headers." for h in ALLOWED_INCLUDES.findall(out.code) if not OK_HEADERS.match(h.split("/")[-1]) or h.startswith(("../", "src/"))]
@@ -233,15 +250,17 @@ async def write_scenarios(ledger: Ledger, gateway: Gateway, root: Path, device: 
         target.unlink(missing_ok=True)
         values["feedback"] = "\n".join(problems)
     else:
-        return {"error": f"The scenarios still didn't compile: {'; '.join(problems)[:400]}"}
+        if previous is not None:  # a failed rewrite keeps the last scenarios, so the bench still has something to run
+            target.write_text(previous, encoding="utf-8", newline="\n")
+        return {"error": f"The scenarios still didn't compile: {'; '.join(problems)[:400]}" + (" The previous scenarios were kept." if previous is not None else "")}
     meta = {"covered": [c.model_dump() for c in out.covered], "not_covered": [n.model_dump() for n in out.not_covered]}
     target.with_suffix(".json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     ledger.append(SYSTEM, "bench.scenarios_written", device=device, scenarios=out.code.count("BENCH_SCENARIO("), not_covered=[n.requirement for n in out.not_covered])
     return meta
 
 
-async def build_bench(ledger: Ledger, gateway: Gateway, root: Path, device: str) -> dict[str, Any]:
-    """Writes every missing fake, then the scenarios, then runs them."""
+async def build_bench(ledger: Ledger, gateway: Gateway, root: Path, device: str, rewrite: str = "", why: str = "") -> dict[str, Any]:
+    """Writes every missing fake, and rewrites the one named in rewrite (a part number) with why it is wrong, then the scenarios, then runs them."""
     state = ledger.state()
     if firmware.is_computer(root, device):
         return {"error": f"{device} runs on a computer: its code is checked by its own tests, not the bench."}
@@ -249,11 +268,17 @@ async def build_bench(ledger: Ledger, gateway: Gateway, root: Path, device: str)
     if not parts:
         return {"error": "No parts are wired to this device's pins yet, so there's nothing to fake. Draft the connection list first."}
     have = {f["component"] for f in fakes(root, device)}
+    key = " ".join(rewrite.lower().split())
+    redo = next((p["component"]["id"] for p in parts if key and " ".join(p["component"]["fields"]["part_number"].lower().split()) == key), None)
+    if key and not redo:
+        return {"error": f"No part called {rewrite} is wired to {device}. Parts: {', '.join(p['component']['fields']['part_number'] for p in parts)}."}
+    if redo and not why.strip():
+        return {"error": "Say why the fake is wrong: what the real part does, from its documents, that the fake does not."}
     written, failed = [], []
     for part in parts:
-        if part["component"]["id"] in have:
+        if part["component"]["id"] in have and part["component"]["id"] != redo:
             continue
-        result = await write_fake(ledger, gateway, root, device, part)
+        result = await write_fake(ledger, gateway, root, device, part, why.strip() if part["component"]["id"] == redo else "")
         (failed if "error" in result else written).append(result.get("error") or result["part_number"])
     scen = await write_scenarios(ledger, gateway, root, device)
     if "error" in scen:
@@ -272,5 +297,6 @@ def summary(root: Path, device: str) -> dict[str, Any]:
     if not last:
         return {"state": "not run"}
     return {"passed": [s["title"] for s in last.get("scenarios", []) if s.get("passed")],
-            "failed": [{"title": s["title"], "why": s.get("error") or "; ".join([c["text"] for c in s.get("checks", []) if not c["ok"]] + [p["text"] for p in s.get("problems", [])])[:300]} for s in last.get("scenarios", []) if not s.get("passed")],
+            "failed": [{"title": s["title"], "why": s.get("error") or "; ".join([c["text"] for c in s.get("checks", []) if not c["ok"]] + [p["text"] for p in s.get("problems", [])])[:300],
+                        **({"bus": s["bus"][:24]} if s.get("bus") else {})} for s in last.get("scenarios", []) if not s.get("passed")],
             "errors": [e["text"] for e in last.get("errors", [])][:5]}

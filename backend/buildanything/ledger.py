@@ -80,6 +80,7 @@ AGENT_WRITES: dict[str, set[str]] = {
     "concept": {"concept_draft"},
     "research": {"source", "claim"},
     "controller": {"requirement", "task", "test"},
+    "cobuilder": {"requirement", "test", "task"},
     "verifier": {"finding"},
     "datasheet": {"parameter"},
     "device_facts": {"device_fact"},
@@ -198,6 +199,18 @@ class Ledger:
             if status == "superseded":  # a screen showing an older list can't bring back what a newer draft replaced
                 raise LedgerError("That was replaced by a newer version. Refresh to see the current one.")
         delegated = actor.kind == "delegated" and kind == "record.confirmed" and self.state().records.get(data.get("id"), {}).get("type") in DELEGATED_RECORDS
+        if actor.kind == "delegated" and actor.name == "autoconfirm" and kind == "record.confirmed" and data.get("auto"):
+            from .autoconfirm import eligible  # the person chose advisory/rapid: records a deterministic check verified confirm themselves
+
+            delegated = eligible(self, str(data.get("id", "")))
+        if actor.kind == "delegated" and actor.name == "autoconfirm" and kind == "packet.acked" and data.get("auto"):
+            from .autoconfirm import ack_eligible
+
+            delegated = ack_eligible(self, str(data.get("name", "")), str(data.get("consumer", "")))
+        if actor.kind == "delegated" and actor.name == "autoconfirm" and kind in ("test.result", "test.result_accepted") and data.get("auto"):
+            from .autoconfirm import result_eligible
+
+            delegated = result_eligible(self, kind, data)
         if actor.kind == "delegated" and kind == "skill.decided" and data.get("approved") and data.get("verified"):
             from .skills import auto_enabled, listing, verified  # the person chose to let Skills through that really passed every check
 
@@ -422,6 +435,15 @@ def _copies(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{**e, "data": dict(e["data"]), "actor": dict(e["actor"])} for e in events]
 
 
+
+def _drop_unreviewed_limits(state, record: dict) -> None:
+    """A part that was retired or rejected takes its unreviewed datasheet limits and facts with it: nobody needs to review them."""
+    if record["type"] != "component":
+        return
+    for other in state.records.values():
+        if other["type"] in ("parameter", "device_fact") and other["status"] == "proposed" and other["fields"].get("component") == record["id"]:
+            other["status"] = "superseded"
+
 def _apply(state: ProjectState, event: dict[str, Any]) -> None:
     state.event_count += 1
     kind, data = event["kind"], event["data"]
@@ -459,6 +481,7 @@ def _apply(state: ProjectState, event: dict[str, Any]) -> None:
         record = state.records.get(data["id"])
         if record:
             record["status"] = "superseded"
+            _drop_unreviewed_limits(state, record)
     elif kind == "record.proposed":
         state.records[data["id"]] = {
             "id": data["id"], "type": data["type"], "status": "proposed",
@@ -468,6 +491,12 @@ def _apply(state: ProjectState, event: dict[str, Any]) -> None:
         record = state.records.get(data["id"])
         if record:
             record["status"] = "confirmed" if kind == "record.confirmed" else "rejected"
+            # A confirmed net that replaces another takes its place; until then the old one stays confirmed.
+            replaced = state.records.get(record["fields"].get("replaces") or "") if kind == "record.confirmed" and record["type"] == "net" else None
+            if replaced and replaced["status"] == "confirmed":
+                replaced["status"] = "superseded"
+            if kind == "record.rejected":
+                _drop_unreviewed_limits(state, record)
     elif kind == "packet.saved":
         old = state.packets.get(data["packet"]["name"], {})
         state.packets[data["packet"]["name"]] = {

@@ -55,6 +55,7 @@ $$(".nav-item").forEach((btn) => {
     $$(".nav-item").forEach((b) => b.classList.toggle("active", b === btn));
     $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${state.activeTab}`));
     if (state.activeTab === "files" && state.projectId) loadFiles();
+    if (state.activeTab === "tests" && state.projectId) loadTests();
   });
 });
 
@@ -95,8 +96,8 @@ async function loadProjects(preferredId = null) {
       : state.projects[0].id;
   state.projectId = nextId;
   sel.value = nextId;
+  connectSSE();          // start the live stream first: it must not wait behind a slow first load
   await refreshAll();
-  connectSSE();
 }
 
 async function loadConnectorsStandalone() {
@@ -125,8 +126,17 @@ async function loadConnectorsStandalone() {
 async function refreshAll() {
   if (!state.projectId) return loadConnectorsStandalone();
   try {
-    state.workflow = await api(`/api/projects/${encodeURIComponent(state.projectId)}/workflow`);
+    const pid = encodeURIComponent(state.projectId);
+    const forProject = state.projectId;
+    // The inbox can be slow while departments work; draw the project as soon as its workflow arrives, and the inbox when it comes.
+    const inboxCall = api(`/api/projects/${pid}/inbox`).catch(() => null);
+    state.workflow = await api(`/api/projects/${pid}/workflow`);
     renderAll();
+    const inbox = await inboxCall;
+    if (state.projectId === forProject) {
+      state.inbox = inbox;
+      renderAll();
+    }
   } catch (err) {
     toast(`Load error: ${err.message}`, true);
   }
@@ -156,6 +166,7 @@ function connectSSE() {
         if (payload.cobuilder) state.workflow.cobuilder = payload.cobuilder;
         if (payload.mentor) state.workflow.mentor = payload.mentor;
         state.workflow.activity = payload.activity;
+        if (payload.agentCalls) state.workflow.agentCalls = payload.agentCalls;
         renderAll();
       } else {
         refreshAll();
@@ -207,8 +218,8 @@ function renderAll() {
   $("#cntDirectives").textContent = (wf.directives || []).length;
   const connCount = (wf.connections || []).filter((c) => c.state === "connected").length;
   $("#cntConnectors").textContent = connCount;
-  $("#cntEvents").textContent = st?.eventCount ?? (wf.activity || []).length;
-  const revCount = (wf.pending?.count || 0) + (st?.openQuestions?.length || 0);
+  $("#cntEvents").textContent = wf.agentCalls?.total ?? 0;
+  const revCount = (wf.pending?.count || 0) + inboxCount(state.inbox) + (state.inbox ? 0 : st?.openQuestions?.length || 0);
   $("#cntReview").textContent = revCount;
 
   renderOverview();
@@ -616,56 +627,52 @@ function renderActivity() {
     )
     .join("") || '<div class="muted small">No AI spend recorded yet.</div>';
 
-  const events = (state.workflow?.activity || []).filter((e) => {
-    if (state.activityFilter === "cobuilder") return e.kind.startsWith("cobuilder.");
-    if (state.activityFilter === "agents") return ["spend.recorded", "report.filed", "dept.message", "command.sent"].includes(e.kind);
-    if (state.activityFilter === "connectors") return e.kind.startsWith("conn.") || e.kind.startsWith("mcp_bridge.") || e.kind === "bridges.auto_set";
-    if (state.activityFilter === "workflow") return e.kind.startsWith("workflow.") || e.kind.startsWith("gate.") || e.kind === "hq.paused";
+  const BAD = new Set(["FAILED", "BLOCKED", "PARTIAL", "ERROR", "STOPPED"]);
+  const rows = (state.workflow?.agentCalls?.rows || []).filter((r) => {
+    if (state.activityFilter === "jobs") return r.kind === "job";
+    if (state.activityFilter === "calls") return r.kind === "call";
+    if (state.activityFilter === "problems") return BAD.has(r.outcome);
     return true;
   });
 
-  const explainableKinds = new Set([
-    "cobuilder.deliverable", "cobuilder.test_result", "cobuilder.completed",
-    "gate.approved", "hq.finished", "dept.message", "protocol.report",
-  ]);
   const feedEl = $("#activityFeed");
-  feedEl.innerHTML = events
-    .map((e) => {
-      const t = (e.at || "").slice(11, 19);
-      const canExplain = e.id && explainableKinds.has(e.kind);
+  const open = new Set([...feedEl.querySelectorAll("details[open]")].map((d) => d.dataset.id));
+  const list = (title, items) => (items || []).length
+    ? `<div class="call-section"><div class="call-label">${esc(title)}</div><ul class="call-list">${items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : "";
+  feedEl.innerHTML = rows
+    .map((r) => {
+      const t = (r.at || "").slice(11, 19);
+      const outcomeClass = BAD.has(r.outcome) ? "badge-amber" : r.outcome === "RUNNING" ? "badge-cyan" : "badge-green";
+      const rep = r.report || {};
+      const calls = (r.calls || []).map((c) => `${c.at.slice(11, 19)}  ${c.agent}  ${c.model} (${c.tier})  $${Number(c.usd).toFixed(4)}  ${c.requests ?? "-"} req`);
+      const attempts = r.count > 1 ? r.attempts.map((a) => `${a.at.slice(11, 19)}  ${a.outcome}  $${Number(a.usd).toFixed(4)}`) : [];
       return `
-      <div class="ev-row">
-        <span class="ev-time">${esc(t)}</span>
-        <span class="ev-kind">${esc(e.kind)}</span>
-        <span>${esc(e.summary)}</span>
-        ${canExplain ? `<button class="btn btn-xs btn-purple" data-explain-ev="${esc(e.id)}">Explain</button>` : `<span></span>`}
-      </div>`;
+      <details class="call-row" data-id="${esc(r.id)}"${open.has(r.id) ? " open" : ""}>
+        <summary>
+          <span class="ev-time">${esc(t)}</span>
+          <span class="badge ${deptBadgeClass(r.agent)}">${esc(r.agent)}</span>
+          <span class="call-title">${esc(r.title)}</span>
+          ${r.count > 1 ? `<span class="badge badge-amber">x${r.count}</span>` : ""}
+          ${(r.crashes || []).length ? `<span class="badge badge-red">${r.crashes.length} crash${r.crashes.length > 1 ? "es" : ""}</span>` : ""}
+          <span class="badge ${outcomeClass}">${esc(r.outcome)}</span>
+          <span class="call-cost">$${Number(r.usd).toFixed(3)}</span>
+        </summary>
+        <div class="call-body">
+          ${list("Why it stopped", r.reason ? [r.reason] : [])}
+          ${list("Tool crashes", r.crashes)}
+          ${list("Task", r.items)}
+          ${rep.type ? `<div class="call-section"><div class="call-label">Report</div><div class="small">${esc(rep.type)}</div></div>` : ""}
+          ${list("Done", rep.done)}
+          ${list("Not checked", rep.not_checked)}
+          ${list("Needs", rep.needs)}
+          ${list("Checks", rep.checks)}
+          ${list(r.count > 1 ? `Attempts (${r.count})` : "Attempts", attempts)}
+          ${list(`AI calls (${calls.length})`, calls)}
+          ${r.seconds ? `<div class="muted small">Took ${Number(r.seconds).toFixed(0)} s</div>` : ""}
+        </div>
+      </details>`;
     })
-    .join("") || '<div class="muted small">No matching events yet.</div>';
-
-  feedEl.querySelectorAll("[data-explain-ev]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const evId = btn.dataset.explainEv;
-      if (!state.projectId || !evId) return;
-      btn.disabled = true;
-      btn.textContent = "...";
-      setMentorOpen(true);
-      try {
-        const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/mentor/explain`, {
-          method: "POST",
-          body: JSON.stringify({ event_id: evId, force: true }),
-        });
-        if (state.workflow) state.workflow.mentor = res;
-        renderMentor();
-        toast("Mentor explained event.");
-      } catch (err) {
-        toast(err.message, true);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "Explain";
-      }
-    });
-  });
+    .join("") || '<div class="muted small">No agent calls yet.</div>';
 }
 
 // ---- Parallel Interactive Mentor Panel ----
@@ -808,44 +815,15 @@ function renderMentor() {
         </div>
       </div>
 
-      <div class="mentor-headline">${esc(n.headline)}</div>
-
-      ${(n.whatHappened || []).length ? `
-        <ul class="mentor-bullets">
-          ${n.whatHappened.map((b) => `<li>${esc(b)}</li>`).join("")}
-        </ul>` : ""}
-
-      <div class="mentor-reason">
-        <div class="mentor-reason-label">Why | Reasoning</div>
-        <div>${esc(n.reasoning)}</div>
+      <div class="mentor-title-line">
+        <div class="mentor-headline">${esc(n.headline)}</div>
+        <button class="btn btn-xs btn-purple" data-explain-note="${esc(n.id)}">Explain on this</button>
       </div>
-
-      ${(n.concepts || []).length ? `
-        <div class="chip-row">
-          ${n.concepts.map((c) => `<button class="concept-chip" data-concept="${esc(c)}" title="Click to ask Mentor about this concept">${esc(c)}</button>`).join("")}
-        </div>` : ""}
-
-      ${(n.files || []).length ? `
-        <div class="chip-row">
-          ${n.files.slice(0, 6).map((f) => `<button class="file-chip" data-file="${esc(f)}" title="Open in Deliverables & Visuals">${esc(f.split("/").pop())}</button>`).join("")}
-        </div>` : ""}
-
-      ${n.watchOut ? `<div class="mentor-watch"><strong>Watch out:</strong> ${esc(n.watchOut)}</div>` : ""}
 
       ${(n.qa || []).length ? `
         <div class="mentor-qa-list">
-          ${n.qa.map((q) => `
-            <div class="qa-bubble">
-              <div class="qa-q">Q: ${esc(q.question)}</div>
-              <div class="qa-a">${esc(q.answer)}</div>
-            </div>
-          `).join("")}
+          ${n.qa.map((q) => `<div class="qa-bubble"><div class="qa-a">${esc(q.answer)}</div></div>`).join("")}
         </div>` : ""}
-
-      <form class="mentor-inline-ask" data-note-id="${esc(n.id)}">
-        <input class="input" placeholder="Ask Mentor about this step..." />
-        <button type="submit" class="btn btn-xs btn-purple">Ask</button>
-      </form>
     `;
 
     card.querySelector("[data-reexplain]")?.addEventListener("click", async (ev) => {
@@ -863,32 +841,15 @@ function renderMentor() {
       finally { btn.disabled = false; }
     });
 
-    card.querySelectorAll("[data-concept]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        btn.disabled = true;
-        await askMentorQuestion(`Explain "${btn.dataset.concept}" and why we used it here.`, n.id);
-      });
-    });
-
-    card.querySelectorAll("[data-file]").forEach((btn) => {
-      btn.addEventListener("click", () => jumpToDeliverableFile(btn.dataset.file));
-    });
-
-    card.querySelector(".mentor-inline-ask").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const form = e.currentTarget;
-      const inp = form.querySelector("input");
-      const btn = form.querySelector("button");
-      const q = inp.value.trim();
-      if (!q) return;
+    card.querySelector("[data-explain-note]").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
       btn.disabled = true;
       btn.textContent = "...";
       try {
-        await askMentorQuestion(q, n.id);
-        inp.value = "";
+        await askMentorQuestion(`Explain this step in more detail: what was done, why, and what it means for the project. Step: ${n.headline}`, n.id);
       } finally {
         btn.disabled = false;
-        btn.textContent = "Ask";
+        btn.textContent = "Explain on this";
       }
     });
 
@@ -939,11 +900,163 @@ function renderReviewTab() {
     }
   }
 
-  const qs = state.workflow?.status?.openQuestions || [];
+  const qs = state.inbox?.questions || state.workflow?.status?.openQuestions || [];
   $("#revQuestionCount").textContent = qs.length;
-  $("#openQuestionsList").innerHTML = qs.length
-    ? qs.map((q) => `<div class="item-card"><div class="item-head"><span class="badge badge-amber">${esc(q.from)}</span><code>${esc(q.id)}</code></div><div class="small">${esc(q.question)}</div></div>`).join("")
-    : '<div class="muted small">No open questions.</div>';
+  const qList = $("#openQuestionsList");
+  qList.innerHTML = qs.length ? "" : '<div class="muted small">No open questions.</div>';
+  for (const q of qs) {
+    const div = document.createElement("div");
+    div.className = "item-card waiting";
+    div.innerHTML = `
+      <div class="item-head"><span class="badge badge-amber">${esc(q.from)}</span><code>${esc(q.id)}</code></div>
+      <div class="small">${esc(q.question)}</div>
+      <textarea class="input" rows="2" placeholder="Your answer"></textarea>
+      <div class="btn-row"><button class="btn btn-sm btn-success">Send answer</button></div>
+    `;
+    div.querySelector("button").addEventListener("click", async () => {
+      const answer = div.querySelector("textarea").value.trim();
+      if (!answer) return toast("Write an answer first.", true);
+      try {
+        await api(`/api/projects/${encodeURIComponent(state.projectId)}/inbox/answers`, {
+          method: "POST", body: JSON.stringify({ answers: [{ request_id: q.id, answer }] }),
+        });
+        toast("Answer sent");
+        await refreshAll();
+      } catch (err) { toast(err.message, true); }
+    });
+    qList.appendChild(div);
+  }
+  renderInbox();
+}
+
+// ---- Your Actions inbox: every decision waiting on the person ----
+function inboxCount(ib) {
+  if (!ib) return 0;
+  const programsOff = (ib.programs || []).filter((p) => !p.run_allowed).length;
+  const tools = (ib.needs || []).filter((n) => n.kind === "tool").length;
+  const acks = (ib.acks || []).length;
+  const blockers = (ib.blockers || []).filter((b) => b.owner === "You" && !(acks && b.text.startsWith("These still need to acknowledge"))).length;
+  return blockers + acks + (ib.writes || []).length + (ib.changes || []).length + programsOff + (ib.testsNeedingApproval ? 1 : 0) + tools;
+}
+
+function inboxRow(badge, badgeClass, title, body = "") {
+  const div = document.createElement("div");
+  div.className = "item-card waiting";
+  div.innerHTML = `<div class="item-head"><span><span class="badge ${badgeClass}">${esc(badge)}</span> ${esc(title)}</span><div class="btn-row"></div></div>${body}`;
+  return div;
+}
+
+function inboxButton(row, label, cls, onClick) {
+  const b = document.createElement("button");
+  b.className = `btn btn-sm ${cls}`;
+  b.textContent = label;
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    try { await onClick(); await refreshAll(); } catch (err) { toast(err.message, true); b.disabled = false; }
+  });
+  row.querySelector(".btn-row").appendChild(b);
+}
+
+function renderInbox() {
+  const ib = state.inbox;
+  const list = $("#inboxList");
+  if (!list) return;
+  const pid = encodeURIComponent(state.projectId || "");
+  $("#inboxCount").textContent = inboxCount(ib);
+  list.innerHTML = "";
+  if (!ib) {
+    list.innerHTML = '<div class="muted small">Couldn\'t load your actions.</div>';
+    return;
+  }
+
+  const acks = ib.acks || [];
+  for (const b of (ib.blockers || []).filter((x) => x.owner === "You" && !(acks.length && x.text.startsWith("These still need to acknowledge")))) {
+    list.appendChild(inboxRow("Blocker", "badge-amber", b.text));
+  }
+
+  for (const a of acks) {
+    const changes = (a.changes || []).map((c) => `<li>${esc(c)}</li>`).join("");
+    const row = inboxRow("Interface", "badge-amber", `${a.consumer} must accept ${a.packet} v${a.version}`,
+      `<div class="muted small">Confirm that ${esc(a.consumer)}'s side handles this version of the message${a.producer ? ` from ${esc(a.producer)}` : ""}. Only you can do this.</div>${changes ? `<ul class="small">${changes}</ul>` : ""}`);
+    inboxButton(row, "Acknowledge", "btn-success", async () => {
+      await api(`/api/projects/${pid}/inbox/ack`, { method: "POST", body: JSON.stringify({ packet: a.packet, consumer: a.consumer }) });
+      toast(`${a.consumer} acknowledged ${a.packet}`);
+    });
+    list.appendChild(row);
+  }
+
+  if (ib.testsNeedingApproval) {
+    const row = inboxRow("Tests", "badge-cyan", `${ib.testsNeedingApproval} proposed tests need your approval before the gate can pass.`);
+    inboxButton(row, "Review tests", "btn-ghost", async () => inspectTests());
+    inboxButton(row, "Approve all", "btn-success", async () => {
+      await api(`/api/projects/${pid}/inbox/tests/approve`, { method: "POST", body: "{}" });
+      toast("Tests approved");
+    });
+    list.appendChild(row);
+  }
+
+  for (const c of ib.changes || []) {
+    const d = c.details || {};
+    const detail = Object.entries(d).map(([k, v]) => `<div class="small"><b>${esc(k)}:</b> ${esc(typeof v === "string" ? v : JSON.stringify(v))}</div>`).join("");
+    const rev = c.review || {};
+    const review = rev.summary ? `<div class="muted small">Headquarters review (${esc(rev.recommendation || "")}): ${esc(rev.summary)}</div>` : '<div class="muted small">Headquarters has not reviewed this yet.</div>';
+    const row = inboxRow(`Change ${c.number}`, "badge-amber", c.title || "Change request",
+      `<div class="small">${esc(c.why || "")}</div>${detail}${review}`);
+    const decide = (approve) => async () => {
+      const reason = approve ? "Approved in Your Actions" : (prompt("Why reject? The department sees this.", "") || "Rejected in Your Actions");
+      await api(`/api/projects/${pid}/changes/${encodeURIComponent(c.id)}/${approve ? "approve" : "reject"}`, { method: "POST", body: JSON.stringify({ reason }) });
+      toast(approve ? `Change ${c.number} approved` : `Change ${c.number} rejected`);
+    };
+    if (rev.summary) {
+      inboxButton(row, "Approve", "btn-success", decide(true));
+      inboxButton(row, "Reject", "btn-danger", decide(false));
+    }
+    list.appendChild(row);
+  }
+
+  for (const w of ib.writes || []) {
+    const params = w.params || {};
+    const script = typeof params.script === "string" ? params.script : JSON.stringify(params, null, 1);
+    const row = inboxRow(w.department || "Agent", "badge-cyan", `wants to run ${w.operation} on ${w.id}`,
+      `<div class="small">${esc(w.why || "")}</div><details><summary class="small">What it will run</summary><pre class="code-block">${esc(script.slice(0, 20000))}</pre></details>`);
+    const decide = (approve) => async () => {
+      const reason = approve ? "Approved in Your Actions" : (prompt("Why reject? The agent sees this so it can fix the request.", "Duplicate of an earlier request") || "Rejected in Your Actions");
+      await api(`/api/connections/requests/${encodeURIComponent(w.request)}/decide`, { method: "POST", body: JSON.stringify({ approve, reason }) });
+      toast(approve ? "Approved and run" : "Rejected");
+    };
+    inboxButton(row, "Approve", "btn-success", decide(true));
+    inboxButton(row, "Reject", "btn-danger", decide(false));
+    list.appendChild(row);
+  }
+
+  for (const p of ib.programs || []) {
+    const what = p.kind === "simulation" ? "run its simulations and save the results" : "build and test its code after each change";
+    const row = inboxRow("Run code", p.run_allowed ? "badge-green" : "badge-muted", `${p.device}: ${p.run_allowed ? "allowed" : "not allowed"} to ${what}`,
+      '<div class="muted small">Python packages go into this project\'s own environment.</div>');
+    inboxButton(row, p.run_allowed ? "Stop allowing" : "Allow", p.run_allowed ? "btn-ghost" : "btn-success", async () => {
+      await api(`/api/projects/${pid}/inbox/autotest`, { method: "POST", body: JSON.stringify({ device: p.device, allowed: !p.run_allowed }) });
+      toast(`${p.device}: ${p.run_allowed ? "stopped" : "allowed"}`);
+    });
+    list.appendChild(row);
+  }
+
+  for (const n of (ib.needs || []).filter((x) => x.kind === "tool")) {
+    list.appendChild(inboxRow("Tool request", "badge-amber", n.text, `<div class="muted small">Handled by ${esc(n.goto || "Reception")}. Ask External Service in Connectors, or tell the department how to do without it.</div>`));
+  }
+
+  for (const n of (ib.needs || []).filter((x) => x.kind === "waiting")) {
+    list.appendChild(inboxRow("Paused", "badge-amber", n.text, ""));
+  }
+
+  if (!list.children.length) list.innerHTML = '<div class="muted small">Nothing is waiting on you.</div>';
+}
+
+async function inspectTests() {
+  const tv = await api(`/api/projects/${encodeURIComponent(state.projectId)}/inbox/tests`);
+  const NL = String.fromCharCode(10);
+  const lines = (tv.tests || []).map((t) => [`${t.key} [${t.status}] ${t.title}`, `  covers: ${(t.covers || []).join(", ")}  owner: ${t.owner}`, `  pass if: ${t.pass_if}`].join(NL));
+  const gaps = (tv.untestable || []).map((u) => `- ${u}`);
+  openInspectModal("Proposed tests", lines.join(NL + NL) + (gaps.length ? NL + NL + "Can't be fully tested yet:" + NL + gaps.join(NL) : ""));
 }
 
 // ---- Files & Visual Preview ----
@@ -1039,6 +1152,7 @@ $("#projectSelect").addEventListener("change", (e) => {
   refreshAll();
   connectSSE();
   if (state.activeTab === "files") loadFiles("");
+  if (state.activeTab === "tests") loadTests();
 });
 
 $("#btnAutoConnectTop").addEventListener("click", async () => {
@@ -1307,15 +1421,6 @@ $("#btnMentorBackfill")?.addEventListener("click", async () => {
   finally { btn.disabled = false; }
 });
 
-$$(".quick-q").forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    const q = btn.dataset.q;
-    if (!q || !state.projectId) return;
-    btn.disabled = true;
-    try { await askMentorQuestion(q, ""); }
-    finally { btn.disabled = false; }
-  });
-});
 
 $("#mentorGeneralForm")?.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -1333,6 +1438,156 @@ $("#mentorGeneralForm")?.addEventListener("submit", async (e) => {
     btn.textContent = "Ask";
   }
 });
+
+// ---- Tests & Laptop Bench ----
+const TEST_BADGE = { partial: "badge-amber", blocked: "badge-amber", outdated: "badge-amber", passed: "badge-green", failed: "badge-red", retest: "badge-amber", deviated: "badge-amber", not_tested: "badge-muted", proven: "badge-green", needs_approval: "badge-cyan", no_test: "badge-red" };
+const TEST_WORD = { partial: "Needs stronger proof", blocked: "Couldn't be tested", outdated: "Outdated", passed: "Passed", failed: "Failed", retest: "Test again", deviated: "Accepted deviation", not_tested: "Not tested", proven: "Proven", needs_approval: "Needs approval", no_test: "No test" };
+
+function testRange(t) {
+  if (!t.metric) return "";
+  const lo = t.min ?? null, hi = t.max ?? null;
+  const range = lo !== null && hi !== null ? (lo === hi ? `= ${lo}` : `${lo} to ${hi}`) : lo !== null ? `at least ${lo}` : hi !== null ? `at most ${hi}` : "";
+  return `${t.metric} ${range} ${t.unit || ""}`.trim();
+}
+
+function resultText(r) {
+  if (!r) return "";
+  if (typeof r === "string") return r;
+  const v = r.value !== null && r.value !== undefined ? ` (${r.value})` : "";
+  return `${r.outcome || ""}${v}${r.auto ? " - recorded automatically from tool output" : ""}: ${r.evidence || ""}`;
+}
+
+async function loadTests() {
+  if (!state.projectId) return;
+  const pid = encodeURIComponent(state.projectId);
+  $("#btnTestsCsv").href = `/api/projects/${pid}/tests.csv`;
+  try {
+    const [tv, bv] = await Promise.all([api(`/api/projects/${pid}/tests`), api(`/api/projects/${pid}/bench`).catch(() => null)]);
+    state.tests = tv;
+    state.bench = bv;
+    renderTests();
+    renderBench();
+  } catch (err) {
+    toast(`Tests: ${err.message}`, true);
+  }
+}
+
+function renderTests() {
+  const tv = state.tests;
+  if (!tv) return;
+  const c = tv.counts || {};
+  $("#testsSummary").textContent = `${c.proven || 0} of ${tv.total || 0} proven`;
+  const open = (tv.tests || []).filter((t) => !["passed"].includes(t.state));
+  $("#cntTestsOpen").textContent = open.length;
+  $("#reqList").innerHTML = (tv.rows || []).map((r) => `
+    <details class="call-row">
+      <summary><span class="badge ${TEST_BADGE[r.status] || "badge-muted"}">${esc(TEST_WORD[r.status] || r.status)}</span>
+        <strong>${esc(r.key)}</strong> <span class="muted small">${esc((r.text || "").slice(0, 140))}${(r.text || "").length > 140 ? "..." : ""}</span>
+        <span class="muted small">Tests: ${esc((r.tests || []).join(", ") || "none")}</span></summary>
+      <p class="small">${esc(r.text)}</p>
+      ${r.deviation ? `<p class="small muted">Deviation: ${esc(typeof r.deviation === "string" ? r.deviation : r.deviation.reason || JSON.stringify(r.deviation))}</p>` : ""}
+    </details>`).join("") + (tv.untestable || []).map((u) => `<p class="small" style="color:var(--amber)">Can't be tested as written: ${esc(u)}</p>`).join("");
+  const list = $("#testsFilter").value === "all" ? tv.tests || [] : open;
+  $("#testList").innerHTML = list.length ? list.map((t) => `
+    <details class="call-row" data-test="${esc(t.id)}">
+      <summary><span class="badge ${TEST_BADGE[t.state] || "badge-muted"}">${esc(TEST_WORD[t.state] || t.state)}</span>
+        <strong>${esc(t.key)}</strong> ${esc(t.title)}
+        <span class="muted small">${esc(t.owner)} | ${esc(t.stage)}${t.metric ? " | " + esc(testRange(t)) : ""}${t.proposals?.length ? ` | ${t.proposals.length} result waiting` : ""}</span></summary>
+      <p class="small"><strong>Covers:</strong> ${esc((t.covers || []).join(", "))} &nbsp; <strong>Relies on:</strong> ${esc((t.relies || []).join("; ") || "nothing listed")}</p>
+      <p class="small"><strong>How:</strong> ${esc(t.procedure)}</p>
+      <p class="small"><strong>Passes if:</strong> ${esc(t.pass_if)}</p>
+      ${t.outdatedBecause ? `<div class="card" style="padding:8px"><p class="small" style="color:var(--amber)">${esc(t.outdatedBecause)}</p>
+        <div class="btn-row"><button class="btn btn-secondary" data-rewrite="${esc(t.id)}">Rewrite this test</button><button class="btn btn-ghost" data-keep="${esc(t.id)}">Keep: it still fits</button></div></div>` : ""}
+      ${(t.staleBecause || []).length ? `<p class="small" style="color:var(--amber)">Test again because: ${esc(t.staleBecause.join("; "))}</p>` : ""}
+      ${t.result ? `<p class="small"><strong>Result:</strong> ${esc(resultText(t.result))}</p>` : ""}
+      ${(t.proposals || []).map((p) => `
+        <div class="card" style="padding:8px">
+          <p class="small"><strong>Proposed by ${esc(p.by || p.department || "a department")}:</strong> ${esc(resultText(p))}</p>
+          <div class="btn-row"><button class="btn btn-success" data-accept="${esc(p.id)}">Accept result</button><button class="btn btn-ghost" data-dismiss="${esc(p.id)}">Dismiss</button></div>
+        </div>`).join("")}
+      <div class="btn-row" style="flex-wrap:wrap;gap:6px">
+        <select class="select-input input-sm" data-outcome><option value="passed">Passed</option><option value="failed">Failed</option></select>
+        ${t.metric ? `<input class="input input-sm" data-value type="number" step="any" placeholder="${esc(t.unit || "value")}" />` : ""}
+        <input class="input" data-evidence placeholder="What you saw: measurement, file, photo, log..." style="flex:1;min-width:220px" />
+        <button class="btn btn-secondary" data-record="${esc(t.id)}">Record result</button>
+      </div>
+    </details>`).join("") : `<p class="muted small">Nothing left to do here.</p>`;
+}
+
+function renderBench() {
+  const bv = state.bench;
+  const box = $("#benchList");
+  if (!bv) { box.innerHTML = `<p class="muted small">No bench information.</p>`; return; }
+  $("#benchCompiler").textContent = bv.compiler ? "g++ found" : "No g++ compiler";
+  box.innerHTML = (bv.devices || []).map((d) => {
+    const res = d.results || {};
+    const scen = res.scenarios || [];
+    const pid = encodeURIComponent(state.projectId);
+    const dev = encodeURIComponent(d.device);
+    const state_ = d.accepted ? `<span class="badge badge-green">Results in use</span>` : `<span class="badge badge-amber">Waiting for your look</span>`;
+    return `<div class="card" style="padding:10px">
+      <div class="card-head"><h3>${esc(d.device)}</h3><span>${state_} ${d.stale ? `<span class="badge badge-amber">Code changed since the last run</span>` : ""}</span></div>
+      ${!d.ready ? `<p class="small muted">No bench yet.</p>` : ""}
+      ${res.stage && !res.ok && res.error ? `<p class="small" style="color:var(--red)">${esc(res.error)}</p>` : ""}
+      ${scen.map((s) => `
+        <details class="call-row"><summary><span class="badge ${s.passed ? "badge-green" : "badge-red"}">${s.passed ? "Passed" : "Failed"}</span> ${esc(s.title)} <span class="muted small">${esc(s.covers || "")} | ${Math.round(s.sim_ms || 0)} ms simulated</span></summary>
+          ${(s.checks || []).map((ck) => `<p class="small" style="color:${ck.ok ? "var(--emerald)" : "var(--red)"}">${esc(ck.who)}: ${esc(ck.text)}</p>`).join("")}
+          ${(s.measures || []).map((m) => `<p class="small muted">${esc(m.name)}: ${esc(m.value)} ${esc(m.unit || "")}</p>`).join("")}
+          ${s.error ? `<p class="small" style="color:var(--red)">${esc(s.error)}</p>` : ""}
+          ${(s.screens || []).map((n) => `<figure><img src="/api/projects/${pid}/bench/${dev}/screens/${s.index}/${encodeURIComponent(n)}" alt="${esc(n)}" style="max-width:260px;image-rendering:pixelated" /><figcaption class="small muted">${esc(n)}</figcaption></figure>`).join("")}
+        </details>`).join("")}
+      <details class="call-row"><summary><strong>Fake parts</strong> <span class="muted small">${(d.fakes || []).length} - what each one assumes</span></summary>
+        ${(d.fakes || []).map((f) => `<div class="small" style="margin:6px 0"><strong>${esc(f.part_number || f.instance)}</strong> <span class="muted">(${esc(f.file)})</span>
+          ${(f.rules || []).length ? `<div class="muted">Enforces: ${esc(f.rules.join(" "))}</div>` : ""}
+          ${(f.gaps || []).length ? `<div style="color:var(--amber)">Assumes or can't check: ${esc(f.gaps.join(" "))}</div>` : ""}</div>`).join("")}
+      </details>
+      ${d.coverage?.not_covered?.length ? `<details class="call-row"><summary><strong>Not covered by the bench</strong> <span class="muted small">${d.coverage.not_covered.length}</span></summary>${d.coverage.not_covered.map((n) => `<p class="small muted">${esc(n.requirement)}: ${esc(n.reason)}</p>`).join("")}</details>` : ""}
+      <div class="btn-row">
+        ${d.ready ? `<button class="btn btn-secondary" data-bench-run="${esc(d.device)}">Run again (free)</button>` : ""}
+        ${d.ready && !d.accepted ? `<button class="btn btn-success" data-bench-accept="${esc(d.device)}">Use these results</button>` : ""}
+        <button class="btn btn-ghost" data-bench-build="${esc(d.device)}">${d.ready ? "Rebuild the bench (costs AI money)" : "Build the bench (costs AI money)"}</button>
+      </div>
+    </div>`;
+  }).join("") || `<p class="muted small">No firmware devices yet.</p>`;
+}
+
+$("#tab-tests").addEventListener("click", async (e) => {
+  const b = e.target.closest("button");
+  if (!b || !state.projectId) return;
+  const pid = encodeURIComponent(state.projectId);
+  const run = async (label, fn) => {
+    b.disabled = true;
+    try { await fn(); toast(label); } catch (err) { toast(err.message, true); } finally { b.disabled = false; }
+  };
+  if (b.dataset.record) {
+    const row = b.closest("[data-test]");
+    const evidence = row.querySelector("[data-evidence]").value.trim();
+    if (!evidence) return toast("Say what you saw, so the result can be traced.", true);
+    const vIn = row.querySelector("[data-value]");
+    const body = { outcome: row.querySelector("[data-outcome]").value, evidence };
+    if (vIn && vIn.value !== "") body.value = Number(vIn.value);
+    return run("Result recorded", async () => { state.tests = await api(`/api/projects/${pid}/tests/${encodeURIComponent(b.dataset.record)}/result`, { method: "POST", body: JSON.stringify(body) }); renderTests(); });
+  }
+  if (b.dataset.rewrite) {
+    if (!confirm("Retire this test so a new one is written for the current wording?")) return;
+    return run("Test retired; a new one will be planned", async () => { state.tests = await api(`/api/projects/${pid}/tests/${encodeURIComponent(b.dataset.rewrite)}/rewrite`, { method: "POST", body: "{}" }); renderTests(); });
+  }
+  if (b.dataset.keep) return run("Kept", async () => { state.tests = await api(`/api/projects/${pid}/tests/${encodeURIComponent(b.dataset.keep)}/keep`, { method: "POST", body: "{}" }); renderTests(); });
+  if (b.dataset.accept) return run("Result accepted", async () => { state.tests = await api(`/api/projects/${pid}/tests/proposals/${encodeURIComponent(b.dataset.accept)}/accept`, { method: "POST", body: "{}" }); renderTests(); });
+  if (b.dataset.dismiss) {
+    const reason = prompt("Why dismiss this result? (optional)") ?? "";
+    return run("Result dismissed", async () => { state.tests = await api(`/api/projects/${pid}/tests/proposals/${encodeURIComponent(b.dataset.dismiss)}/dismiss`, { method: "POST", body: JSON.stringify({ reason }) }); renderTests(); });
+  }
+  const dev = b.dataset.benchRun || b.dataset.benchAccept || b.dataset.benchBuild;
+  if (dev) {
+    const action = b.dataset.benchRun ? "run" : b.dataset.benchAccept ? "accept" : "build";
+    if (action === "build" && !confirm("Rebuilding writes new fakes and scenarios with AI and costs money. Go ahead?")) return;
+    b.textContent = action === "accept" ? "Saving..." : "Running...";
+    return run(action === "accept" ? "Bench results now in use" : "Bench finished", async () => { state.bench = await api(`/api/projects/${pid}/bench/${encodeURIComponent(dev)}/${action}`, { method: "POST", body: "{}" }); renderBench(); });
+  }
+});
+$("#btnRefreshTests").addEventListener("click", loadTests);
+$("#testsFilter").addEventListener("change", renderTests);
 
 // Boot
 loadProjects().catch((err) => toast(err.message, true));

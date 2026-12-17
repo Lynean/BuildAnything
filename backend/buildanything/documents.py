@@ -57,12 +57,33 @@ def doc_kind(sheet: dict[str, Any]) -> str:
     return sheet["fields"].get("doc", "datasheet")
 
 
+_UNIT = re.compile(r"^(?:\d+(?:\.\d+)?[-/])?\d+(?:\.\d+)?(?:v|vdc|a|ma|mah|ah|wh|w|mw|c|s|p|awg|mm|cm|m|g|kg|hz|khz|mhz|ghz|ohms?|k|r|uf|nf|pf|uh|mh|rpm|kv|db|bit|ch|pin|pins|x)?$", re.I)
+_MODELISH = re.compile(r"(?=.*[a-z])(?=.*\d)[a-z0-9][a-z0-9\-_.+/]{2,}", re.I)
+
+
+def spec_only(part_number: str) -> bool:
+    """A part named only by its ratings ("2S 350 mAh LiPo, 20C", "Generic 5 A UBEC") has no model number, so no
+    manufacturer document can exist for it; the listing that gets bought carries the specs instead."""
+    text = part_number.strip()
+    if not text:
+        return False
+    if re.match(r"generic", text, re.I):
+        return True
+    tokens = [t.strip(",;:()[]") for t in re.split(r"\s+", text)]
+    return not any(_MODELISH.fullmatch(t) and not _UNIT.match(t) for t in tokens if t)
+
+
 def category(component: dict[str, Any]) -> str:
     f = component["fields"]
     if f.get("category") in CATEGORIES:
         return f["category"]
     if f.get("generic"):
         return "generic"
+    if spec_only(str(f.get("part_number", ""))):
+        from .designneeds import SAFETY_ITEM  # a safety part's missing document is still the person's call
+
+        if not SAFETY_ITEM.search(" ".join(str(f.get(k, "")) for k in ("part_number", "role", "fills"))):
+            return "generic"
     text = f"{f.get('part_number', '')} {f.get('role', '')}"
     if DEV_BOARD.search(text):
         return "dev_board"
@@ -76,12 +97,28 @@ def latest_docs(state: ProjectState) -> dict[tuple[str, str], dict[str, Any]]:
     return {(d["fields"]["component"], doc_kind(d)): d for d in state.of_type("datasheet")}
 
 
+_WAIVERS: dict[str, tuple[bytes, dict[str, dict[str, str]]]] = {}
+
+
+def _all_waivers(ledger: Ledger) -> dict[str, dict[str, str]]:
+    """Every component's waived document kinds, read from the ledger once per ledger version. Reading all events once per
+    component made the gate report take seconds on a long project and froze the server while it ran."""
+    key = ledger._key() if ledger.path.exists() else b""
+    known = _WAIVERS.get(str(ledger.path))
+    if known and known[0] == key:
+        return known[1]
+    found: dict[str, dict[str, str]] = {}
+    for e in ledger.events():
+        if e["kind"] == "component.doc_missing":
+            found.setdefault(e["data"]["id"], {})[e["data"]["doc"]] = e["data"]["reason"]
+    _WAIVERS[str(ledger.path)] = (key, found)
+    return found
+
+
 def waived(ledger: Ledger, component: dict[str, Any]) -> dict[str, str]:
     """Kinds a person said don't exist for this part, with their reason."""
     out = {k: component["fields"]["no_datasheet"] for k in DOC_KINDS} if component["fields"].get("no_datasheet") else {}
-    for e in ledger.events():
-        if e["kind"] == "component.doc_missing" and e["data"]["id"] == component["id"]:
-            out[e["data"]["doc"]] = e["data"]["reason"]
+    out.update(_all_waivers(ledger).get(component["id"], {}))
     return out
 
 
