@@ -45,15 +45,18 @@ def run_arm(runner: str, work_dir: Path, request_text: str, use_skill: bool) -> 
         return {"ok": False, "error": f"Runner CLI '{tool}' not found on PATH.", "elapsed_s": 0.0}
     (work_dir / "REQUEST.md").write_text(request_text, encoding="utf-8")
     if use_skill:
+        local_skill = work_dir / ".buildanything_skill"
+        shutil.copytree(SKILL_MD.parent, local_skill, ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
         prompt = (
-            f"Follow the BuildAnything skill instructions in {SKILL_MD} (Short path; do not ask questions, state any assumptions and build directly). "
+            f"Follow the BuildAnything skill instructions in .buildanything_skill/SKILL.md "
+            f"(Short path; do not ask questions, state any assumptions and build directly). "
             f"Build everything requested in REQUEST.md inside this folder."
         )
     else:
         prompt = "Build everything requested in REQUEST.md inside this folder. Do not ask questions; state any assumptions and complete the build."
 
     if tool == "codex":
-        cmd = [exe, "exec", "--full-auto", "--skip-git-repo-check", "-C", str(work_dir)]
+        cmd = [exe, "exec", "-s", "workspace-write", "--skip-git-repo-check", "-C", str(work_dir)]
         if model:
             cmd.extend(["-m", model])
         cmd.append(prompt)
