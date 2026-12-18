@@ -20,23 +20,37 @@ For headless 3D CAD with Sculta (`sculta-3d`, zero GPU, millisecond exports): au
 
 ## Electrical and PCB
 
-Confirm exact part variants and official datasheet limits, including operating conditions, voltage domains, current, pin roles, startup states, pull-ups, decoupling, protections, and connector polarity. Do not infer pin compatibility from a matching connector shape or board family. Check peak and continuous power, startup/inrush, thermal limits, and actuator/battery behavior where relevant.
+**Enforced PDF Datasheet, Pinout & ERC/DRC Gate:** Before claiming any PCB design is fab-ready, download the actual manufacturer PDF datasheet into `datasheets/<MPN>.pdf` for every active IC, RF module, sensor, and regulator in `bom.json`, verify every symbol pin number/function and PCB footprint (pad count, pitch, pad size, exposed pad, RF/optical keepout) directly against the PDF, and run:
+`python "<skill>/scripts/pcb_check.py" --bom bom.json --datasheets datasheets/ --kicad-dir kicad/`
+It verifies real `%PDF-` files (rejecting missing, empty, or HTML bot-block pages), enforces schematic/PCB pin-count parity against `bom.json`, blocks disabled critical ERC rules or exclusions in `.kicad_pro`, and runs native `kicad-cli` ERC and DRC (`--schematic-parity`). Exit `1` blocks fab-readiness until fixed; exit `2` (`Not checked`) must be reported explicitly as **unverified / NOT fab-ready**. If a PDF is blocked by a login, paywall, or bot-check, do not halt the rest of the build — keep going, mark that part **unverified / NOT fab-ready**, and at the end give the person one batched list of exact filenames to drop into `datasheets/<MPN>.pdf` (or open-datasheet substitutes).
 
-When using the legacy electrical ledger, valid pin roles are `power_in`, `power_out`, `gnd`, `input`, `output`, `io`, and `pullup`. I2C nets require explicit pull-up resistors to the appropriate rail. Record DRC/ERC results and their scope; passing app checks does not replace native schematic/PCB checks.
+Confirm exact part variants and operating limits (voltage domains, peak/continuous current, startup/inrush, strap states, pull-ups, decoupling, protections, thermal/battery limits, and connector polarity) directly from the downloaded PDFs — never infer pin compatibility from a connector shape or board family. When using the legacy electrical ledger, valid pin roles are `power_in`, `power_out`, `gnd`, `input`, `output`, `io`, and `pullup`, and I2C nets require explicit pull-up resistors to the right rail.
 
 For the Altium AD25 bridge, inspect the live environment before scripting and keep Altium open without a blocking modal. DelphiScript helpers must be top-level; avoid nested procedures and `RaiseException`. Write diagnostic results to files. Schematic wires use `SetState_VerticesCount(2)` and 1-based `SetState_Vertex`. If building a Windows scripting launcher, Altium's scripting command requires a raw command string so quoted `ProjectName`/`ProcName` fields reach `CreateProcessW` intact.
 
 ## Firmware and software
 
-Use agreed pins, hardware facts, and packet definitions as the source of truth. Cite datasheets for registers, timing, and electrical assumptions. Keep safety state and communications behavior explicit: an actuator lock need not suppress decoding, logging, and acknowledgements. Track timestamps, units, limits, calibration, and reconnect behavior.
+Use agreed pins, hardware facts, and packet definitions as the source of truth. Never type GPIO numbers, I2C/SPI addresses, or register bitmasks from memory: cross-check board pin definitions against the schematic/netlist and verify register addresses, bitmasks, and timing directly against the downloaded PDFs in `datasheets/`.
+
+Keep core logic (DSP, sensor fusion, gesture/control state machines, packet parsers, safety interlocks) behind a thin Hardware Abstraction Layer (HAL) so it compiles and runs on the host under unit tests and `engine.py mistakes` (planted faults). Always run the actual target compiler (`arm-none-eabi-gcc`, `arduino-cli`, `pio`, `west`, `mpy-cross`, etc.) when installed; if the target toolchain is absent, report **not compiled for target** explicitly. Enforce non-blocking bus timeouts and a defined fail-safe boot/recovery state so a missing or wedged sensor cannot hang the MCU.
+
+Keep safety state and communications behavior explicit: an actuator lock need not suppress decoding, logging, and acknowledgements. Track timestamps, units, limits, calibration, and reconnect behavior.
 
 Choose checks that establish observable requirements. Record build toolchain, commands, working directory, pass/fail, output artifacts, and untested targets. Compilation, fake hardware tests, and simulation each establish different things. Do not describe any as a successful flash or physical bring-up without evidence.
 
 For this repository's Mission Control UI, preserve vanilla ES modules and neutral grey-black surfaces. No CSS gradients, glow shadows, or emojis. Canvas rendering must avoid `ctx.filter`; use prepared offscreen sprites when needed.
 
-## Simulation
+## Simulation (Testing & User Visualization)
 
-State model assumptions, initial conditions, numerical settings, sensor/actuator abstractions, and what is not modeled. Compare outputs against requirement thresholds. Use actual exported geometry when geometry is the claimed subject. Keep generated demonstrations separate from measurements and hardware validation.
+Use simulation both as a **verification method** (before building, buying, or energizing hardware) and as a **user visualization tool** so the person can see and interact with how the design behaves.
+
+- **Choose the smallest real simulator for the domain:**
+  - *Sensors, DSP & firmware logic:* Drive the **actual** HAL-decoupled firmware/DSP code (not a separate toy rewrite) with synthetic sensor streams including noise, drift, dropouts, and threshold jitter from `CASES.md`.
+  - *Circuits & power:* Run SPICE (`ngspice`) or equation-based transient checks (battery discharge, LDO dropout, charger termination, RC/filtering, thermal rise).
+  - *Mechanics & motion:* Use `MuJoCo` (when installed) or kinematic/physics scripts built from the **actual exported CAD dimensions/geometry**.
+  - *User visualization:* Provide an interactive browser sim (HTML/Canvas/WebGL verified with `browse.mjs`), multi-frame renders, or clear time-series plots showing inputs, internal mode transitions, and requirement threshold lines.
+- **Keep simulation honest:** State model assumptions, initial conditions, noise/timestep settings, and what is *not* modeled. Compare outputs directly against measurable requirement thresholds, and verify with `engine.py mistakes` (planted faults) that a broken controller or out-of-spec parameter fails the sim.
+- **Label evidence accurately:** Keep simulated runs and visual demos strictly separate from bench measurements and physical device proof.
 
 ## Procurement
 

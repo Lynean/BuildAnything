@@ -69,7 +69,7 @@ def ask(who, prompt, files, out):
         print(f"Not checked: {tool} is not installed. Give a fresh agent of your own the brief in {brief} and only these files: "
               + ", ".join(str(f) for f in files), file=sys.stderr)
         return 2
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         staged = Path(tmp) / "__answer__.txt"
         used_names: set[str] = set()
         for idx, f in enumerate(files):

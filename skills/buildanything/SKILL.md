@@ -29,7 +29,7 @@ For anything bigger than a small tool, also ask whether the request and the work
 - Instead of step 3's fresh agent: `outside.py review --request REQUEST.md --files <the work>`.
 If a tool is missing, the script says "Not checked" and leaves a brief for a fresh agent of your own.
 
-1. When changing something that exists, first run its tests and read what was agreed. Reread the request and list what it asks for, including the rules that are easy to miss. Check each general rule agreed earlier, such as what to print when there is nothing to show, against everything new. Build it, with tests for each item. Tests run the program and look at what comes out; searching its code for text proves nothing.
+1. When changing something that exists, first run its tests and read what was agreed. Reread the request and list what it asks for, including the rules that are easy to miss. Check each general rule agreed earlier, such as what to print when there is nothing to show, against everything new. Build it, with tests for each item. Tests run the program and look at what comes out; searching its code for text proves nothing. For software/algorithm simulations or visual test benches, also read `## Simulation` in [engineering guidance](references/engineering.md).
    For anything with a screen, also open it and use it as the person would, start to finish, including a wrong entry and reopening it: `node <skill>/scripts/browse.mjs page.html steps.js` does this in a hidden browser at phone size. `steps.js` holds lines such as `await click("Add student")`, `await fill("#name", "Emma")`, `see("4 left")` and `// reopen`. Confirm messages are accepted for you, so deleting and undoing can be tried too. Keep it with the tests. If it can't run, say the screen wasn't checked.
 2. Test the tests: `engine.py mistakes --root <folder> --params @m.json` runs your check on a copy with one planted mistake at a time; your files stay untouched. Plant at least three different, realistic ones, aimed at the rules you are least sure the tests cover. Strengthen the tests until each is caught, unless one does no harm.
    `{"command":["python","-m","unittest"],"files":["tool.py","test_tool.py"],"mistakes":[{"file":"tool.py","old":"age < 30","new":"age <= 30"}]}`
@@ -42,7 +42,7 @@ When the request is clear, a small, cheap model such as Haiku (or gpt-6-luna in 
 
 ## Full path
 
-Read [working with the engine](references/existing-projects.md), then keep the record there as you go. It links each requirement to the test that proves it, marks a result for retest when something it relied on changes, and tells the next session what was agreed. For hardware also read [engineering guidance](references/engineering.md).
+Read [working with the engine](references/existing-projects.md), then keep the record there as you go. It links each requirement to the test that proves it, marks a result for retest when something it relied on changes, and tells the next session what was agreed. For hardware and simulation (as a test method and user visualization), also read [engineering guidance](references/engineering.md).
 
 1. Start with `cobuilder context`, and read everything agreed before changing anything. Check `paused` and the person's directives: if paused, only inspect and report. Only the person clears a pause.
 2. Record what the person asked for as requirements with their exact words, including general rules such as limits, formats and things that must never happen. The next session can't see this conversation.
@@ -51,7 +51,7 @@ Read [working with the engine](references/existing-projects.md), then keep the r
 
 ## Always
 
-- **Outside numbers need a source.** Never state one from memory as fact. Give lookups to a small, cheap agent if you can, one question each, and have it return the exact quote, its conditions and the source. Check that the quote is about the right part and the right column, such as typical or maximum. Call anything else a guess.
+- **Outside numbers need a source.** Never state one from memory as fact. Give lookups to a small, cheap agent if you can, one question each, and have it return the exact quote, its conditions and the source. Check that the quote is about the right part and the right column, such as typical or maximum. Call anything else a guess. For PCB/hardware designs, download the real manufacturer PDF datasheets into `datasheets/` and verify every IC's pinout and footprint land pattern directly against the PDF before claiming fab-readiness (see [engineering guidance](references/engineering.md)).
 - **Say only what was shown.** A check that can't fail proves nothing. Paper, simulation and software results are not results from the real device. Report failures, skipped steps and things you couldn't test.
 - **Stop for the person before** spending money; flashing, energizing or moving hardware; publishing, sending or deleting; or changing the project's goal, unless they already authorized that exact action. Carry on with everything else, and don't invent other approvals. Leave tests that need a person until last.
 - Respect the person's existing files, layout and directives. Ask only for decisions that materially affect the work.
