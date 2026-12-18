@@ -46,7 +46,10 @@ def run_arm(runner: str, work_dir: Path, request_text: str, use_skill: bool) -> 
     (work_dir / "REQUEST.md").write_text(request_text, encoding="utf-8")
     if use_skill:
         local_skill = work_dir / ".buildanything_skill"
-        shutil.copytree(SKILL_MD.parent, local_skill, ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
+        pkg_spec = importlib.util.spec_from_file_location("ba_package", HERE.parent / "package.py")
+        pkg_mod = importlib.util.module_from_spec(pkg_spec)
+        pkg_spec.loader.exec_module(pkg_mod)
+        pkg_mod.build(local_skill)
         prompt = (
             f"Follow the BuildAnything skill instructions in .buildanything_skill/SKILL.md "
             f"(Short path; do not ask questions, state any assumptions and build directly). "
