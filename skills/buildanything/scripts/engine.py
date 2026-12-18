@@ -14,7 +14,7 @@ PACKAGED = Path(__file__).resolve().parents[1] / "engine"
 
 
 def is_checkout(folder):
-    return (folder / "backend/buildanything/cli.py").is_file()
+    return (folder / "skills/buildanything/engine/buildanything/cli.py").is_file() or (folder / "backend/buildanything/cli.py").is_file()
 
 
 def checkouts():
@@ -28,14 +28,16 @@ def checkouts():
 def locate():
     """(folder to import the engine from, Python to run it with, default projects folder)"""
     named = os.environ.get("BUILDANYTHING_HOME")
-    home = Path(named) if named else next((c for c in checkouts() if is_checkout(c)), None)
-    if named and not is_checkout(home):  # named explicitly, so never quietly use another copy
-        raise SystemExit("BUILDANYTHING_HOME doesn't point to a BuildAnything folder.")
-    if home:
-        own = next((p for p in (home / "backend/.venv/Scripts/python.exe", home / "backend/.venv/bin/python") if p.is_file()), None)
-        return home / "backend", str(own or sys.executable), home / "projects"
+    if named:
+        home = Path(named)
+        if not is_checkout(home):  # named explicitly, so never quietly use another copy
+            raise SystemExit("BUILDANYTHING_HOME doesn't point to a BuildAnything folder.")
+        eng = home / "skills/buildanything/engine" if (home / "skills/buildanything/engine/buildanything/cli.py").is_file() else home / "backend"
+        return eng, sys.executable, home / "projects"
     if (PACKAGED / "buildanything/cli.py").is_file():
-        return PACKAGED, sys.executable, Path.home() / "BuildAnything" / "projects"
+        home = next((c for c in checkouts() if (c / "projects").is_dir()), None)
+        projects = (home / "projects") if home else (Path.home() / "BuildAnything" / "projects")
+        return PACKAGED, sys.executable, projects
     raise SystemExit("This copy of the skill has no engine in it. Install it again from the packaged version.")
 
 

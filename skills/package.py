@@ -1,7 +1,7 @@
-"""Builds the BuildAnything skill as one folder, engine included, and installs it or zips it for another computer.
+"""Builds the BuildAnything skill as one self-contained folder and installs it or zips it for another computer.
 
-The engine is copied from backend/buildanything each time, so there is only one version to maintain. The web app, the MCP
-server and their libraries are left out. Installing replaces only files an earlier install wrote.
+The lean local engine lives directly inside skills/buildanything/engine/buildanything (zero OpenAI/MCP/web API
+dependencies). Installing replaces only files an earlier install wrote.
 
     python skills/package.py --install              # Claude Code, Codex and Antigravity on this computer
     python skills/package.py --zip buildanything-skill.zip
@@ -14,20 +14,17 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-ENGINE = HERE.parent / "backend" / "buildanything"
-LEFT_OUT = {"api.py", "bench_api.py", "phase3_api.py", "sync_api.py", "mcp_server.py"}
 MANIFEST = "engine/files.json"
 
 
 def build(target: Path) -> list[str]:
     """Writes the whole skill into an empty folder and returns its files."""
-    shutil.copytree(HERE / "buildanything", target, ignore=shutil.ignore_patterns("__pycache__", "engine"), dirs_exist_ok=True)
-    package = target / "engine" / "buildanything"
-    package.mkdir(parents=True)
-    for source in ENGINE.glob("*.py"):
-        if source.name not in LEFT_OUT:
-            shutil.copy2(source, package / source.name)
-    shutil.copytree(ENGINE / "bench_runtime", package / "bench_runtime", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(
+        HERE / "buildanything",
+        target,
+        ignore=shutil.ignore_patterns("__pycache__", "installed_from.json", "files.json"),
+        dirs_exist_ok=True,
+    )
     files = sorted(p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file())
     (target / MANIFEST).write_text(json.dumps(files, indent=1), encoding="utf-8")
     return files
