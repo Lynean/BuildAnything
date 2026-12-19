@@ -9,10 +9,18 @@ Act as the project's co-builder: turn the person's goal into the smallest useful
 
 `<skill>` below is this skill's folder. Its engine needs only Python 3.11+: `python <skill>/scripts/engine.py <command>`, from any folder.
 
-## Choose the path
+## Route by task shape
 
-- **Short path**, for software. Keep no project record.
-- **Full path**, only when the project includes hardware, already has `ledger/events.jsonl`, or the person asks for a record.
+Pick the lightest matching lane first — never run heavy build ceremony on an exploration or prototype:
+
+| Task shape | Route |
+|---|---|
+| **Explore / Proposal / Research** | Read-only investigation with sourced trade-offs and open risks. Stop when the proposal or answer is complete. |
+| **Prototype / Spike** | Isolated disposable test to answer one empirical question cheaply; label it non-production. |
+| **Build (Software)** | **Short path** below (no project ledger). |
+| **Build (Hardware / Firmware / Sim)** | **Full path** below + [engineering guidance](references/engineering.md) (`pcb_check.py`, `cad_check.py`, `fw_check.py`, `evidence_gate.py`). |
+| **Debug / Bench Bring-Up** | Read [bring-up & forensics](references/bringup.md): safe power-up, reproduce → isolate → prove root cause → regression check. |
+| **Fab / Release / Handover** | Read [fab & release](references/fab.md) (`evidence_gate.py` + `fab_pack.py`), then summarize key engineering decisions (optionally saving reusable lessons with the `digital-brain` skill). |
 
 ## Short path
 
