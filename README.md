@@ -17,11 +17,22 @@ On another computer, unzip it into the host's skill folder and start a fresh ses
 
 Example: **Use $buildanything to design a USB clap lamp; stop at a sourced concept proposal.**
 
-Project records live in the BuildAnything engine: `cobuilder plan` files requirements and tests, `cobuilder verify` runs a check against named files, and `tests summary` shows what is proven. It needs no model API key or running server. Run it from any folder with `python <skill>/scripts/engine.py <command>`; `view <id>` opens a small read-only page of the project's state. The engine in the package is copied from `backend/buildanything`, so edit it there and install again.
+Project records live in the self-contained BuildAnything engine (`skills/buildanything/engine/`): `cobuilder plan` files requirements and tests, `cobuilder verify` runs a check against named files, and `tests summary` shows what is proven. It needs no model API key or running server. Run it from any folder with `python <skill>/scripts/engine.py <command>`; `view <id>` opens a small read-only page of the project's state.
 
 The host maintains requirements, coordinates disciplines, builds deliverables, explains decisions, and records actual verification evidence. Projects made with the application continue in the same record; see [working with the engine](skills/buildanything/references/existing-projects.md).
 
-The Mission Control application below is now an optional viewer over the same records. Its internal agent paths still use model APIs; the skill never runs them. Existing application source and project data are preserved.
+## Ensuring your agent uses BuildAnything every time
+
+Skills alone can fade over long conversations. To make an agent follow `/buildanything` consistently across every session:
+
+1. **Pin a 3-line standing rule** in your host's always-on rules file (`~/.gemini/GEMINI.md` for Antigravity, `CLAUDE.md` for Claude Code, `AGENTS.md` for Codex, or `.cursor/rules`):
+   ```markdown
+   For any coding, hardware, firmware, or CAD build/edit task, follow the `buildanything` skill:
+   run unit tests + `engine.py mistakes` + a blind `outside.py review` before claiming done,
+   and explicitly report which checks ran vs. were skipped.
+   ```
+2. **Enforce mechanically in Git / CI:** Run `evidence_gate.py status`, unit tests, and domain checkers (`pcb_check.py`, `cad_check.py`, `fw_check.py`) in `.github/workflows/ci.yml` or a `pre-commit` hook so unverified or stale changes fail automatically.
+3. **Ask for artifacts, not claims:** End prompts with *"use `/buildanything` and show me `mistakes` + `REVIEW.md`"* so the agent has to produce real command outputs rather than self-reporting "done".
 
 ---
 
