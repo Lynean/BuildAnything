@@ -18,9 +18,21 @@ ENG_MD = REPO_ROOT / "skills" / "buildanything" / "references" / "engineering.md
 PACKAGE_PY = REPO_ROOT / "skills" / "package.py"
 
 
-def _write_pdf(path: Path, body: bytes = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n") -> None:
+def _write_pdf(path: Path, body: bytes | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(body)
+    if body is not None:
+        path.write_bytes(body)
+        return
+    try:
+        import fitz  # type: ignore
+
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((72, 72), "1. Pinout Configuration\nPin 1 VDD, Pin 2 GND\n2. Package Dimensions")
+        doc.save(str(path))
+        doc.close()
+    except ImportError:
+        path.write_bytes(b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n")
 
 
 def _make_clean_pro(path: Path, erc_exclusions: list | None = None, drc_exclusions: list | None = None, sevs: dict | None = None) -> None:
@@ -521,6 +533,45 @@ class TestPcbCheck(unittest.TestCase):
             r2 = _run_check(["--bom", str(root / "bom_u1.json"), "--datasheets", str(ds), "--kicad-dir", str(kd), "--kicad-cli", str(cli)])
             self.assertEqual(r2.returncode, 1)
             self.assertIn("expected 4", r2.stdout)
+
+    def test_multi_pdf_list_doc_index_and_unreadable_pdf_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ds = root / "ds"
+            _write_pdf(ds / "u1_ds.pdf")
+            _write_pdf(ds / "u1_sim.pdf")
+            # Multi-PDF list passes when both exist and generates DOCS_INDEX.md
+            bom_p = root / "bom.json"
+            bom_p.write_text(json.dumps({"components": [
+                {"ref": "U1", "mpn": "MOD-1", "role": "RF MCU", "datasheets": ["u1_ds.pdf", "u1_sim.pdf"]},
+                {"ref": "BT1", "mpn": "CELL-50", "role": "50mAh LiPo"},
+            ]}), encoding="utf-8")
+            idx_p = root / "DOCS_INDEX.md"
+            r = _run_check(["--bom", str(bom_p), "--datasheets", str(ds), "--doc-index", str(idx_p)])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            idx_txt = idx_p.read_text(encoding="utf-8")
+            self.assertIn("u1_ds.pdf", idx_txt)
+            self.assertIn("u1_sim.pdf", idx_txt)
+            self.assertIn("BT1", idx_txt)
+            # Removing companion PDF from list must fail
+            (ds / "u1_sim.pdf").unlink()
+            r2 = _run_check(["--bom", str(bom_p), "--datasheets", str(ds)])
+            self.assertEqual(r2.returncode, 1)
+            self.assertIn("u1_sim.pdf", r2.stdout)
+            # If fitz is installed, verify a real blank (no-text) PDF is caught as unreadable
+            try:
+                import fitz  # type: ignore
+            except ImportError:
+                return
+            doc = fitz.open()
+            doc.new_page()  # blank image-only/no-text page
+            doc.save(str(ds / "blank.pdf"))
+            doc.close()
+            bom_b = root / "bom_blank.json"
+            bom_b.write_text(json.dumps({"components": [{"ref": "U2", "datasheet": "blank.pdf"}]}), encoding="utf-8")
+            r3 = _run_check(["--bom", str(bom_b), "--datasheets", str(ds)])
+            self.assertEqual(r3.returncode, 1)
+            self.assertIn("unreadable text", r3.stdout)
 
 
 if __name__ == "__main__":

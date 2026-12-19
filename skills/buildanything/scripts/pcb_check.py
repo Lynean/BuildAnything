@@ -242,49 +242,177 @@ def expand_bom_components(rows: list[dict[str, Any]]) -> tuple[list[dict[str, An
 # Core checks
 # ---------------------------------------------------------------------------
 
-def check_datasheets(components: list[dict[str, Any]], datasheets_dir: Path) -> list[str]:
+def _inspect_pdf_content(pdf_path: Path) -> dict[str, Any]:
+    """Optional content & TOC extractor using fitz (PyMuPDF) or pypdf when installed.
+    Gracefully degrades when neither PDF library is installed (zero hard dependency).
+    """
+    info: dict[str, Any] = {"pages": None, "text_ok": None, "headings": [], "note": ""}
+    try:
+        import fitz  # type: ignore
+
+        doc = fitz.open(pdf_path)
+        info["pages"] = len(doc)
+        if len(doc) == 0:
+            doc.close()
+            return info
+        toc = doc.get_toc(simple=True) or []
+        headings = [f"{'  ' * max(0, lvl - 1)}{title.strip()}" for lvl, title, _pg in toc[:15] if title.strip()]
+        sample_pages = min(len(doc), 5)
+        sample_txt = "\n".join(doc[i].get_text() for i in range(sample_pages))
+        stripped = "".join(ch for ch in sample_txt if not ch.isspace())
+        if len(stripped) == 0:
+            info["text_ok"] = False
+            info["note"] = "no extractable text (image-only/scanned PDF)"
+        else:
+            printable = sum(32 <= ord(c) < 127 or c in "µΩ°±×·–—’“”" for c in stripped[:2000])
+            ratio = printable / max(len(stripped[:2000]), 1)
+            info["text_ok"] = ratio >= 0.70
+            if not info["text_ok"]:
+                info["note"] = f"garbled/unreadable font encoding (readable ratio {ratio:.2f} < 0.70)"
+        if not headings and info["text_ok"]:
+            for line in sample_txt.splitlines():
+                s = line.strip()
+                if 4 <= len(s) <= 70 and re.match(r"^(?:\d+(?:\.\d+)?\s+[A-Z]|[A-Z][A-Z0-9\s/-]{3,})$", s):
+                    headings.append(s)
+                    if len(headings) >= 10:
+                        break
+        info["headings"] = headings
+        doc.close()
+        return info
+    except ImportError:
+        pass
+    except Exception:
+        # Synthetic/minimal test PDFs that pass %PDF- header but aren't full xref tables
+        return info
+
+    try:
+        from pypdf import PdfReader  # type: ignore
+
+        reader = PdfReader(str(pdf_path))
+        info["pages"] = len(reader.pages)
+        sample_txt = "\n".join((reader.pages[i].extract_text() or "") for i in range(min(len(reader.pages), 5)))
+        stripped = "".join(ch for ch in sample_txt if not ch.isspace())
+        if len(stripped) == 0:
+            info["text_ok"] = False
+            info["note"] = "no extractable text (image-only/scanned PDF)"
+        else:
+            printable = sum(32 <= ord(c) < 127 or c in "µΩ°±×·–—’“”" for c in stripped[:2000])
+            ratio = printable / max(len(stripped[:2000]), 1)
+            info["text_ok"] = ratio >= 0.70
+            if not info["text_ok"]:
+                info["note"] = f"garbled/unreadable font encoding (readable ratio {ratio:.2f} < 0.70)"
+        return info
+    except Exception:
+        return info
+
+
+def _collect_component_docs(comp: dict[str, Any]) -> list[str]:
+    docs: list[str] = []
+    if comp.get("datasheet"):
+        docs.append(comp["datasheet"])
+    extra = comp.get("datasheets")
+    if isinstance(extra, list):
+        docs.extend(extra)
+    elif isinstance(extra, str) and extra.strip():
+        docs.append(extra)
+    return docs
+
+
+def check_datasheets(components: list[dict[str, Any]], datasheets_dir: Path) -> tuple[list[str], list[dict[str, Any]]]:
     problems: list[str] = []
+    doc_records: list[dict[str, Any]] = []
     ds_root = datasheets_dir.resolve()
     for comp in components:
         ref = comp["ref"]
-        ds_field = comp.get("datasheet")
+        docs = _collect_component_docs(comp)
         req_flag = comp.get("require_datasheet")
-        needs_ds = bool(ds_field) or (req_flag is True) or (req_flag is not False and bool(ACTIVE_REF_RE.match(ref)))
+        needs_ds = bool(docs) or (req_flag is True) or (req_flag is not False and bool(ACTIVE_REF_RE.match(ref)))
         if not needs_ds:
             continue
-        if not ds_field or not isinstance(ds_field, str) or not ds_field.strip():
+        if not docs:
             problems.append(f"{ref}: missing datasheet PDF entry (active component requires local PDF in datasheets/)")
+            doc_records.append({"ref": ref, "mpn": comp.get("mpn", ""), "role": comp.get("role", ""), "file": None, "status": "MISSING"})
             continue
-        ds_str = ds_field.strip()
-        if ds_str.lower().startswith(("http://", "https://", "ftp://")):
-            problems.append(f"{ref}: datasheet '{ds_str}' is a URL; download the local PDF into datasheets/")
-            continue
-        p = Path(ds_str)
-        if p.is_absolute():
-            problems.append(f"{ref}: datasheet '{ds_str}' must be a relative filename inside datasheets/")
-            continue
-        candidate = (ds_root / p).resolve()
-        try:
-            candidate.relative_to(ds_root)
-        except ValueError:
-            problems.append(f"{ref}: datasheet '{ds_str}' resolves outside datasheets/ ({candidate})")
-            continue
-        if not candidate.exists() or not candidate.is_file():
-            problems.append(f"{ref}: datasheet PDF missing: {candidate}")
-            continue
-        try:
-            data = candidate.read_bytes()
-        except OSError as exc:
-            problems.append(f"{ref}: cannot read datasheet '{candidate}': {exc}")
-            continue
-        if len(data) == 0:
-            problems.append(f"{ref}: datasheet PDF is empty (0 bytes): {candidate.name}")
-            continue
-        if not data.startswith(b"%PDF-"):
-            problems.append(
-                f"{ref}: datasheet '{candidate.name}' does not start with %PDF- magic header (likely HTML/bot-block)"
-            )
-    return problems
+        for ds_field in docs:
+            if not isinstance(ds_field, str) or not ds_field.strip():
+                problems.append(f"{ref}: empty datasheet entry")
+                continue
+            ds_str = ds_field.strip()
+            if ds_str.lower().startswith(("http://", "https://", "ftp://")):
+                problems.append(f"{ref}: datasheet '{ds_str}' is a URL; download the local PDF into datasheets/")
+                doc_records.append({"ref": ref, "mpn": comp.get("mpn", ""), "role": comp.get("role", ""), "file": ds_str, "status": "URL_REJECTED"})
+                continue
+            p = Path(ds_str)
+            if p.is_absolute():
+                problems.append(f"{ref}: datasheet '{ds_str}' must be a relative filename inside datasheets/")
+                continue
+            candidate = (ds_root / p).resolve()
+            try:
+                candidate.relative_to(ds_root)
+            except ValueError:
+                problems.append(f"{ref}: datasheet '{ds_str}' resolves outside datasheets/ ({candidate})")
+                continue
+            if not candidate.exists() or not candidate.is_file():
+                problems.append(f"{ref}: datasheet PDF missing: {candidate}")
+                doc_records.append({"ref": ref, "mpn": comp.get("mpn", ""), "role": comp.get("role", ""), "file": ds_str, "status": "MISSING"})
+                continue
+            try:
+                data = candidate.read_bytes()
+            except OSError as exc:
+                problems.append(f"{ref}: cannot read datasheet '{candidate}': {exc}")
+                continue
+            if len(data) == 0:
+                problems.append(f"{ref}: datasheet PDF is empty (0 bytes): {candidate.name}")
+                doc_records.append({"ref": ref, "mpn": comp.get("mpn", ""), "role": comp.get("role", ""), "file": candidate.name, "status": "EMPTY"})
+                continue
+            if not data.startswith(b"%PDF-"):
+                problems.append(
+                    f"{ref}: datasheet '{candidate.name}' does not start with %PDF- magic header (likely HTML/bot-block)"
+                )
+                doc_records.append({"ref": ref, "mpn": comp.get("mpn", ""), "role": comp.get("role", ""), "file": candidate.name, "status": "NOT_PDF"})
+                continue
+            meta = _inspect_pdf_content(candidate)
+            if meta["text_ok"] is False:
+                problems.append(f"{ref}: datasheet '{candidate.name}' has unreadable text ({meta['note']})")
+            doc_records.append({
+                "ref": ref,
+                "mpn": comp.get("mpn", ""),
+                "role": comp.get("role", ""),
+                "file": candidate.name,
+                "status": "UNREADABLE" if meta["text_ok"] is False else "OK",
+                "pages": meta["pages"],
+                "headings": meta["headings"],
+                "note": meta["note"],
+            })
+    return problems, doc_records
+
+
+def write_doc_index(path: Path, doc_records: list[dict[str, Any]], components: list[dict[str, Any]]) -> None:
+    """Write a compact Markdown index of downloaded datasheets for outside.py nitpick."""
+    covered_refs = {r["ref"] for r in doc_records}
+    lines = [
+        "# Datasheet Index (Auto-Generated by pcb_check.py)",
+        "",
+        "Pass this file alongside `PLAN.md` and `bom.json` to `outside.py nitpick` to audit whether",
+        "the downloaded PDFs contain sufficient engineering info (pinouts, land patterns, RF/thermal/PCM specs).",
+        "",
+        "| Ref | MPN | Role | File | Status | Pages | Key Sections / Notes |",
+        "|---|---|---|---|---|---:|---|",
+    ]
+    for r in doc_records:
+        pg = str(r.get("pages")) if r.get("pages") is not None else "—"
+        sec = "; ".join(r.get("headings") or [])[:160] or r.get("note") or "—"
+        lines.append(
+            f"| {r['ref']} | `{r.get('mpn') or '—'}` | {r.get('role') or '—'} | `{r.get('file') or 'NONE'}` | **{r['status']}** | {pg} | {sec} |"
+        )
+    # Also list BOM items without datasheets (e.g. batteries/connectors/passives) so nitpick sees what lacks a PDF
+    no_doc = [c for c in components if c["ref"] not in covered_refs]
+    if no_doc:
+        lines.extend(["", "## BOM Items Without Linked Datasheet PDFs", ""])
+        for c in no_doc:
+            lines.append(f"- **{c['ref']}** (`{c.get('mpn', '')}`): {c.get('role', '')}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _is_ignored_kicad_file(path: Path) -> bool:
@@ -537,6 +665,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--datasheets", type=Path, required=True, help="Folder containing downloaded PDF datasheets")
     ap.add_argument("--kicad-dir", type=Path, default=None, help="Optional folder containing .kicad_sch/.kicad_pcb/.kicad_pro")
     ap.add_argument("--kicad-cli", type=str, default=None, help="Explicit path to kicad-cli executable")
+    ap.add_argument("--doc-index", type=Path, default=None, help="Optional output path for Markdown datasheet TOC index (for outside.py nitpick)")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
     args = ap.parse_args(argv)
 
@@ -554,7 +683,10 @@ def main(argv: list[str] | None = None) -> int:
     not_checked: list[str] = []
     kicad_details: dict[str, Any] = {}
 
-    problems.extend(check_datasheets(components, args.datasheets))
+    ds_probs, doc_records = check_datasheets(components, args.datasheets)
+    problems.extend(ds_probs)
+    if args.doc_index is not None:
+        write_doc_index(args.doc_index, doc_records, components)
 
     if args.kicad_dir is not None:
         k_probs, k_nc, kicad_details = run_kicad_checks(components, args.kicad_dir, args.kicad_cli)
