@@ -51,7 +51,9 @@ DEFAULT_FORBIDDEN_PY_MODULES = (
 
 C_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^">]+)[">]')
 PY_IMPORT_RE = re.compile(r"^\s*(?:from\s+([A-Za-z0-9_.]+)\s+import|import\s+([A-Za-z0-9_.,\s]+))")
-RUST_USE_RE = re.compile(r"^\s*use\s+(nrf\w*|stm32\w*|esp_hal|rp_pico|embassy_nrf|embassy_stm32|cortex_m)\b")
+RUST_USE_RE = re.compile(
+    r"^\s*use\s+(nrf\w*|stm32\w*|esp_hal|esp_idf_\w*|rp_pico|rp2040_hal|embassy_\w+|cortex_m)\b"
+)
 
 
 def check_hal_boundary(core_dir: Path, extra_forbidden: list[str] | None = None) -> list[str]:
@@ -82,8 +84,9 @@ def check_hal_boundary(core_dir: Path, extra_forbidden: list[str] | None = None)
             if ext in {".c", ".h", ".cc", ".cpp", ".hpp"}:
                 m = C_INCLUDE_RE.match(line)
                 if m:
-                    hdr = m.group(1).strip()
-                    if any(pat.match(hdr) for pat in c_pats):
+                    hdr = m.group(1).strip().replace("\\", "/")
+                    hdr_base = hdr.rsplit("/", 1)[-1]
+                    if any(pat.match(hdr) or pat.match(hdr_base) for pat in c_pats):
                         violations.append(
                             f"{rel}:{lineno}: HAL violation — core logic includes hardware header '{hdr}'"
                         )

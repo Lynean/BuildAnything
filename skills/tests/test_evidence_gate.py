@@ -60,6 +60,42 @@ class TestEvidenceGate(unittest.TestCase):
             self.assertEqual(rep["results"]["unit_tests"]["state"], "FAIL")
             self.assertEqual(rep["results"]["pcb_check"]["state"], "MISSING")
 
+    def test_directory_added_file_and_input_mutated_during_run_mark_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d = root / "design"
+            d.mkdir()
+            (d / "a.txt").write_text("v1\n", encoding="utf-8")
+            manifest = root / "evidence.json"
+
+            # Clean directory record
+            rc = evidence_gate.main([
+                "record", "--manifest", str(manifest), "--id", "dir_check",
+                "--inputs", "design", "--", sys.executable, "-c", "print('ok')",
+            ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(evidence_gate.evaluate_status(manifest)[0], 0)
+
+            # Adding a new file to the recorded directory must flip to STALE
+            (d / "b.txt").write_text("new\n", encoding="utf-8")
+            rc_st, rep = evidence_gate.evaluate_status(manifest)
+            self.assertEqual(rc_st, 1)
+            self.assertEqual(rep["results"]["dir_check"]["state"], "STALE")
+            self.assertIn("added", rep["results"]["dir_check"]["reasons"][0])
+
+            # Command that mutates its own input while running must NOT pass or be FRESH_PASS
+            f = root / "mut.txt"
+            f.write_text("before\n", encoding="utf-8")
+            rc_mut = evidence_gate.main([
+                "record", "--manifest", str(manifest), "--id", "mut_check",
+                "--inputs", "mut.txt", "--", sys.executable, "-c",
+                "from pathlib import Path; Path('mut.txt').write_text('after\\n')",
+            ])
+            self.assertEqual(rc_mut, 1)
+            rc_st2, rep2 = evidence_gate.evaluate_status(manifest, required=["mut_check"])
+            self.assertEqual(rc_st2, 1)
+            self.assertEqual(rep2["results"]["mut_check"]["state"], "STALE")
+
 
 if __name__ == "__main__":
     unittest.main()

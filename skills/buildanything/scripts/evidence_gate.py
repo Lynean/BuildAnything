@@ -34,14 +34,17 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _resolve_inputs(inputs: list[str], base_dir: Path) -> dict[str, str]:
+def _resolve_inputs(inputs: list[str], base_dir: Path) -> tuple[dict[str, str], list[str]]:
     digests: dict[str, str] = {}
+    dirs: list[str] = []
     for raw in inputs:
         p = Path(raw)
         resolved = p if p.is_absolute() else (base_dir / p)
         if not resolved.exists():
             raise FileNotFoundError(f"Input file not found: {resolved}")
         if resolved.is_dir():
+            dir_key = resolved.relative_to(base_dir).as_posix() if resolved.is_relative_to(base_dir) else str(resolved)
+            dirs.append(dir_key)
             for child in sorted(resolved.rglob("*")):
                 if child.is_file():
                     rel = child.relative_to(base_dir).as_posix() if child.is_relative_to(base_dir) else str(child)
@@ -49,7 +52,7 @@ def _resolve_inputs(inputs: list[str], base_dir: Path) -> dict[str, str]:
         else:
             key = resolved.relative_to(base_dir).as_posix() if resolved.is_relative_to(base_dir) else str(resolved)
             digests[key] = _sha256_file(resolved)
-    return digests
+    return digests, dirs
 
 
 def _load_manifest(path: Path) -> dict:
@@ -67,10 +70,11 @@ def record_check(
 ) -> tuple[int, dict]:
     base_dir = (cwd or manifest_path.resolve().parent).resolve()
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    before_digests = _resolve_inputs(inputs, base_dir)
+    before_digests, before_dirs = _resolve_inputs(inputs, base_dir)
 
     proc = subprocess.run(command, cwd=str(base_dir), capture_output=True, text=True)
-    after_digests = _resolve_inputs(inputs, base_dir)
+    after_digests, after_dirs = _resolve_inputs(inputs, base_dir)
+    mutated = before_digests != after_digests
 
     entry = {
         "id": check_id,
@@ -78,9 +82,10 @@ def record_check(
         "cwd": str(base_dir),
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "exit_code": proc.returncode,
-        "status": "PASS" if proc.returncode == 0 else "FAIL",
-        "inputs": after_digests,
-        "inputs_mutated_during_run": before_digests != after_digests,
+        "status": "PASS" if (proc.returncode == 0 and not mutated) else "FAIL",
+        "inputs": before_digests,
+        "input_dirs": sorted(set(before_dirs) | set(after_dirs)),
+        "inputs_mutated_during_run": mutated,
         "stdout_tail": (proc.stdout or "")[-1200:],
         "stderr_tail": (proc.stderr or "")[-1200:],
     }
@@ -88,7 +93,7 @@ def record_check(
     manifest = _load_manifest(manifest_path)
     manifest.setdefault("checks", {})[check_id] = entry
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return proc.returncode, entry
+    return (0 if (proc.returncode == 0 and not mutated) else 1), entry
 
 
 def evaluate_status(manifest_path: Path, required: list[str] | None = None) -> tuple[int, dict]:
@@ -121,7 +126,10 @@ def evaluate_status(manifest_path: Path, required: list[str] | None = None) -> t
             reasons.append(f"Last run failed (exit_code={entry.get('exit_code')})")
 
         stale_files: list[str] = []
-        for rel, recorded_hash in (entry.get("inputs") or {}).items():
+        if entry.get("inputs_mutated_during_run"):
+            stale_files.append("inputs mutated while check was running")
+        recorded_inputs = entry.get("inputs") or {}
+        for rel, recorded_hash in recorded_inputs.items():
             p = Path(rel)
             resolved = p if p.is_absolute() else (base_dir / p)
             if not resolved.exists():
@@ -130,6 +138,17 @@ def evaluate_status(manifest_path: Path, required: list[str] | None = None) -> t
                 cur_hash = _sha256_file(resolved)
                 if cur_hash != recorded_hash:
                     stale_files.append(f"{rel} (modified)")
+        for rel_dir in (entry.get("input_dirs") or []):
+            dp = Path(rel_dir)
+            dres = dp if dp.is_absolute() else (base_dir / dp)
+            if not dres.is_dir():
+                stale_files.append(f"{rel_dir} (directory deleted)")
+                continue
+            for child in sorted(dres.rglob("*")):
+                if child.is_file():
+                    ckey = child.relative_to(base_dir).as_posix() if child.is_relative_to(base_dir) else str(child)
+                    if ckey not in recorded_inputs:
+                        stale_files.append(f"{ckey} (added)")
 
         if stale_files:
             reasons.append("Inputs changed since verification: " + ", ".join(stale_files))

@@ -44,6 +44,16 @@ class TestFwCheck(unittest.TestCase):
             self.assertEqual(fw_check.main(["--core-dir", str(core), "--bin", str(fw_bin), "--max-bytes", "2048"]), 0)
             self.assertEqual(fw_check.main(["--core-dir", str(core), "--bin", str(fw_bin), "--max-bytes", "512"]), 1)
 
+    def test_catches_prefixed_c_vendor_header_and_rust_esp_idf_hal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            core = Path(td) / "core"
+            core.mkdir()
+            (core / "main.c").write_text("#include <vendor/stm32f4xx.h>\n", encoding="utf-8")
+            (core / "lib.rs").write_text("use esp_idf_hal::i2c::I2cDriver;\n", encoding="utf-8")
+            viols = fw_check.check_hal_boundary(core)
+            self.assertTrue(any("vendor/stm32f4xx.h" in v for v in viols))
+            self.assertTrue(any("esp_idf_hal" in v for v in viols))
+
 
 if __name__ == "__main__":
     unittest.main()

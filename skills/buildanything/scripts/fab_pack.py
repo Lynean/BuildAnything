@@ -58,7 +58,7 @@ def _sha256(path: Path) -> str:
 
 
 def _slug(name: str) -> str:
-    s = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip()).strip("_")
+    s = re.sub(r"[^A-Za-z0-9_-]+", "_", name.strip()).strip("_-")
     return s or "hardware"
 
 
@@ -109,10 +109,16 @@ def export_kicad_fab(pcb_path: Path, board_out: Path, kicad_cli: str) -> list[st
         if proc.returncode != 0:
             errors.append(f"kicad-cli {label} failed for {pcb_path.name}: {(proc.stderr or proc.stdout).strip()[:300]}")
 
-    if not any(gerber_dir.iterdir()):
+    gerber_files = [p for p in gerber_dir.iterdir() if p.is_file()]
+    if not gerber_files:
         errors.append(f"No Gerber files generated for {pcb_path.name}")
-    if not any(drill_dir.iterdir()):
+    elif any(p.stat().st_size == 0 for p in gerber_files):
+        errors.append(f"Empty (0-byte) Gerber file generated for {pcb_path.name}")
+    drill_files = [p for p in drill_dir.iterdir() if p.is_file()]
+    if not drill_files:
         errors.append(f"No drill files generated for {pcb_path.name}")
+    elif any(p.stat().st_size == 0 for p in drill_files):
+        errors.append(f"Empty (0-byte) drill file generated for {pcb_path.name}")
     if not cpl_csv.is_file() or cpl_csv.stat().st_size == 0:
         errors.append(f"Empty or missing CPL CSV for {pcb_path.name}")
     return errors
@@ -142,9 +148,16 @@ def build_fab_pack(
     if not bom_path.is_file():
         return 1, {"error": f"BOM not found: {bom_path}"}
     bom_data = json.loads(bom_path.read_text(encoding="utf-8"))
+    comps = bom_data.get("components")
+    if not isinstance(comps, list) or len(comps) == 0:
+        return 1, {"error": f"BOM has no components: {bom_path}"}
     proj_slug = _slug(pack_name or str(bom_data.get("project") or bom_path.parent.name))
 
-    stage = out_dir / proj_slug
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_resolved = out_dir.resolve()
+    stage = (out_resolved / proj_slug).resolve()
+    if not stage.is_relative_to(out_resolved) or stage == out_resolved:
+        return 1, {"error": f"Refusing unsafe staging path: {stage}"}
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True, exist_ok=True)
@@ -159,23 +172,28 @@ def build_fab_pack(
 
     # 3. KiCad Gerbers / drill / CPL
     exported_boards: list[str] = []
-    if kicad_dir and kicad_dir.is_dir():
-        pcbs = sorted(kicad_dir.glob("*.kicad_pcb"))
-        if pcbs:
-            kcli = _find_kicad_cli()
-            if not kcli:
-                msg = "kicad-cli not found; skipped Gerber/drill/CPL export"
-                if require_kicad:
-                    errors.append(msg)
-                else:
-                    warnings.append(msg)
+    if kicad_dir is not None:
+        if not kicad_dir.is_dir():
+            errors.append(f"KiCad directory not found: {kicad_dir}")
+        else:
+            pcbs = sorted(kicad_dir.glob("*.kicad_pcb"))
+            if not pcbs:
+                errors.append(f"No .kicad_pcb files found in {kicad_dir}")
             else:
-                for pcb in pcbs:
-                    b_out = stage / "pcb" / pcb.stem
-                    b_errs = export_kicad_fab(pcb, b_out, kcli)
-                    errors.extend(b_errs)
-                    if not b_errs:
-                        exported_boards.append(pcb.stem)
+                kcli = _find_kicad_cli()
+                if not kcli:
+                    msg = "kicad-cli not found; cannot export Gerber/drill/CPL deliverables"
+                    if require_kicad:
+                        errors.append(msg)
+                    else:
+                        warnings.append(msg)
+                else:
+                    for pcb in pcbs:
+                        b_out = stage / "pcb" / pcb.stem
+                        b_errs = export_kicad_fab(pcb, b_out, kcli)
+                        errors.extend(b_errs)
+                        if not b_errs:
+                            exported_boards.append(pcb.stem)
 
     # 4. 3D CAD exports (.stl, .glb, .step, .3mf)
     copied_cad: list[str] = []
@@ -232,7 +250,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cad-dir", type=Path, default=None, help="Directory containing .stl/.glb/.step files")
     ap.add_argument("--docs-index", type=Path, default=None, help="Optional DOCS_INDEX.md to include")
     ap.add_argument("--evidence", type=Path, default=None, help="Optional evidence.json freshness gate")
-    ap.add_argument("--require-kicad", action="store_true", help="Fail if kicad-cli is unavailable")
+    ap.add_argument("--allow-missing-kicad", action="store_true", help="Warn instead of failing if kicad-cli is unavailable")
+    ap.add_argument("--require-kicad", action="store_true", help="(Default when --kicad-dir is given) Fail if kicad-cli is unavailable")
     ap.add_argument("--name", default=None, help="Override release zip base name")
     args = ap.parse_args(argv)
 
@@ -243,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
         cad_dir=args.cad_dir,
         docs_index=args.docs_index,
         evidence_path=args.evidence,
-        require_kicad=args.require_kicad,
+        require_kicad=(not args.allow_missing_kicad),
         pack_name=args.name,
     )
     if rc != 0:

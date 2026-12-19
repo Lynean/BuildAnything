@@ -32,6 +32,34 @@ class TestBrainNote(unittest.TestCase):
             self.assertIn("tags: [battery, hardware, lipo]", txt)
             self.assertIn("LP551215.pdf", txt)
 
+    def test_no_silent_overwrite_yaml_backslash_escape_and_blocks_vault_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault = Path(td) / "vault"
+            vault.mkdir()
+            p1 = brain_note.write_note(
+                vault=vault, title="Power Design", note_type="lesson",
+                project=r"C:\Users\Alice\Ring", tags=["hw"],
+                what="Use LDO.", why="Low noise.", breaks="Ripple.",
+            )
+            # Second note with same slug must NOT overwrite p1
+            p2 = brain_note.write_note(
+                vault=vault, title="Power Design!", note_type="lesson",
+                project="Other", tags=["hw"],
+                what="Use buck.", why="Efficiency.", breaks="EMI.",
+            )
+            self.assertNotEqual(p1, p2)
+            self.assertTrue(p1.is_file() and p2.is_file())
+            self.assertIn("Use LDO.", p1.read_text(encoding="utf-8"))
+            self.assertIn(r'project: "C:\\Users\\Alice\\Ring"', p1.read_text(encoding="utf-8"))
+
+            # Vault escape via ../ must raise ValueError
+            with self.assertRaises(ValueError):
+                brain_note.write_note(
+                    vault=vault, title="Escape", note_type="lesson",
+                    project="X", tags=[], what="a", why="b", breaks="c",
+                    subdir="../outside",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ unrelated files. Defaults to ./docs/brain if no --vault or DIGITAL_BRAIN_VAULT i
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 from datetime import date
@@ -29,22 +30,32 @@ def write_note(
     breaks: str,
     source: str = "",
     subdir: str = "engineering",
+    overwrite: bool = False,
 ) -> Path:
-    target_dir = vault / subdir
+    vault_resolved = vault.resolve()
+    target_dir = (vault_resolved / subdir).resolve()
+    if not target_dir.is_relative_to(vault_resolved):
+        raise ValueError(f"Refusing to write outside vault: subdir '{subdir}' resolves to {target_dir}")
     target_dir.mkdir(parents=True, exist_ok=True)
-    path = target_dir / f"{_slug(title)}.md"
+    base_slug = _slug(title)
+    path = target_dir / f"{base_slug}.md"
+    if path.exists() and not overwrite:
+        idx = 2
+        while (target_dir / f"{base_slug}-{idx}.md").exists():
+            idx += 1
+        path = target_dir / f"{base_slug}-{idx}.md"
 
     tag_list = ", ".join(sorted({t.strip().lstrip("#") for t in tags if t.strip()}))
     lines = [
         "---",
-        f'title: "{title.replace(chr(34), chr(39))}"',
+        f"title: {json.dumps(title)}",
         f"date: {date.today().isoformat()}",
         f"type: {note_type}",
-        f'project: "{project.replace(chr(34), chr(39))}"',
+        f"project: {json.dumps(project)}",
         f"tags: [{tag_list}]",
     ]
     if source.strip():
-        lines.append(f'source: "{source.replace(chr(34), chr(39))}"')
+        lines.append(f"source: {json.dumps(source.strip())}")
     lines.extend([
         "---",
         "",
@@ -74,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--what", required=True)
     ap.add_argument("--why", required=True)
     ap.add_argument("--breaks", required=True)
+    ap.add_argument("--overwrite", action="store_true", help="Overwrite an existing note with the same slug")
     args = ap.parse_args(argv)
 
     out = write_note(
@@ -87,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         breaks=args.breaks,
         source=args.source,
         subdir=args.subdir,
+        overwrite=args.overwrite,
     )
     print(f"SAVED: {out}")
     return 0
